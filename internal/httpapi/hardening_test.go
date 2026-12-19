@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/audit"
 	"github.com/Jishnu-Prasad888/popcorn/internal/auth"
@@ -122,7 +123,12 @@ func TestUploadAndCopyRefuseAFullDisk(t *testing.T) {
 }
 
 func TestLoginLimitIgnoresUsernameAndUntrustedForwardedFor(t *testing.T) {
-	_, client := newAuthTestServer(t)
+	server := newAuthServer(t)
+	// Hold the limiter's clock: on a slow machine each password check takes
+	// long enough to earn the next attempt back.
+	start := time.Now()
+	server.ratelimit.now = func() time.Time { return start }
+	client := &testClient{handler: server.Handler()}
 	var last int
 	for i := range rateLimitCapacity + 3 {
 		n := strconv.Itoa(i)
