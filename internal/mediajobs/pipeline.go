@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/catalog"
 	"github.com/Jishnu-Prasad888/popcorn/internal/jobs"
@@ -77,10 +78,21 @@ func pendingKinds(ctx context.Context, db *sql.DB, kind string) (int, error) {
 	return n, err
 }
 
+// failedRetryAfter is how long a job that used up its retries keeps the same
+// work from being queued again. A provider outage or a dropped network must
+// not leave an item unmatched for good.
+const failedRetryAfter = 6 * time.Hour
+
 // pendingPayloadKeys returns a payload field of every queued or running job
-// of a kind, so the same work is not queued twice.
-func pendingPayloadKeys(ctx context.Context, db *sql.DB, kind, field string) (map[string]bool, error) {
-	rows, err := db.QueryContext(ctx, `SELECT payload FROM index_jobs WHERE kind = ? AND status IN ('queued', 'running', 'failed')`, kind)
+// of a kind, so the same work is not queued twice, and of jobs that failed
+// after failedSince. A zero failedSince leaves failed jobs out.
+func pendingPayloadKeys(ctx context.Context, db *sql.DB, kind, field string, failedSince time.Time) (map[string]bool, error) {
+	since := "9999" // sorts after every stored time
+	if !failedSince.IsZero() {
+		since = failedSince.UTC().Format("2006-01-02T15:04:05.000000000Z07:00")
+	}
+	rows, err := db.QueryContext(ctx, `SELECT payload FROM index_jobs WHERE kind = ?
+		AND (status IN ('queued', 'running') OR (status = 'failed' AND finished_at > ?))`, kind, since)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +135,7 @@ func (p *Pipeline) runSync(ctx context.Context, q *jobs.Queue, db *sql.DB, libra
 	// Probes first: they are quick, and runtimes and chapter markers come
 	// from them.
 	if probe.Available() && len(res.NeedProbe) > 0 {
-		pending, err := pendingPayloadKeys(ctx, db, jobs.KindProbe, "file_id")
+		pending, err := pendingPayloadKeys(ctx, db, jobs.KindProbe, "file_id", time.Now().Add(-failedRetryAfter))
 		if err != nil {
 			return err
 		}
@@ -142,7 +154,7 @@ func (p *Pipeline) runSync(ctx context.Context, q *jobs.Queue, db *sql.DB, libra
 		EnqueueMetadata(ctx, q, p.Logger, res.NeedMetadata, false)
 	}
 	if settings.GenerateThumbs && stream.Available() {
-		p.enqueueThumbnails(ctx, q)
+		p.enqueueThumbnails(ctx, q, catalog.NewStore(db, libraryID))
 	}
 	p.notify(libraryID)
 	return nil
@@ -151,7 +163,11 @@ func (p *Pipeline) runSync(ctx context.Context, q *jobs.Queue, db *sql.DB, libra
 // EnqueueMetadata queues metadata fetches for items, skipping items already
 // queued. force refetches matched items too (a refresh).
 func EnqueueMetadata(ctx context.Context, q *jobs.Queue, logger *slog.Logger, items []catalog.ItemRef, force bool) int {
-	pending, err := pendingPayloadKeys(ctx, q.RawDB(), jobs.KindMetadata, "item_id")
+	failedSince := time.Now().Add(-failedRetryAfter)
+	if force {
+		failedSince = time.Time{}
+	}
+	pending, err := pendingPayloadKeys(ctx, q.RawDB(), jobs.KindMetadata, "item_id", failedSince)
 	if err != nil {
 		logger.Warn("pending metadata jobs", "error", err)
 		return 0
@@ -170,7 +186,10 @@ func EnqueueMetadata(ctx context.Context, q *jobs.Queue, logger *slog.Logger, it
 	return n
 }
 
-func (p *Pipeline) enqueueThumbnails(ctx context.Context, q *jobs.Queue) {
+func (p *Pipeline) enqueueThumbnails(ctx context.Context, q *jobs.Queue, store *catalog.Store) {
+	if missing, err := store.MissingThumbnails(ctx, 1); err != nil || len(missing) == 0 {
+		return
+	}
 	if active, err := q.HasActive(ctx, jobs.KindThumbnails); err != nil || active {
 		return
 	}
@@ -210,7 +229,7 @@ func (p *Pipeline) runProbe(ctx context.Context, q *jobs.Queue, db *sql.DB, libr
 	if n, err := pendingKinds(ctx, db, jobs.KindProbe); err == nil && n == 0 {
 		p.flushChanged(libraryID)
 		if p.Settings.Get(ctx).GenerateThumbs && stream.Available() {
-			p.enqueueThumbnails(ctx, q)
+			p.enqueueThumbnails(ctx, q, store)
 		}
 	}
 	return nil
@@ -266,7 +285,7 @@ func (p *Pipeline) runMetadata(ctx context.Context, q *jobs.Queue, db *sql.DB, l
 	if n, qerr := pendingKinds(ctx, db, jobs.KindMetadata); qerr == nil && n == 0 {
 		p.flushChanged(libraryID)
 		if p.Settings.Get(ctx).GenerateThumbs && stream.Available() {
-			p.enqueueThumbnails(ctx, q)
+			p.enqueueThumbnails(ctx, q, catalog.NewStore(db, libraryID))
 		}
 	} else if qerr == nil && n%10 == 0 {
 		p.flushChanged(libraryID)
@@ -281,7 +300,7 @@ func (p *Pipeline) runThumbnails(ctx context.Context, q *jobs.Queue, db *sql.DB,
 	if err != nil {
 		return err
 	}
-	done := 0
+	done, recorded := 0, 0
 	for _, it := range items {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -292,9 +311,9 @@ func (p *Pipeline) runThumbnails(ctx context.Context, q *jobs.Queue, db *sql.DB,
 		}
 		if err := store.GenerateArtwork(ctx, root, popcornDir, it.Type, it.ID, kind, 0, false); err != nil {
 			p.Logger.Debug("thumbnail", "type", it.Type, "id", it.ID, "error", err)
-			// Record a failure as a generated placeholder-free marker so the
-			// item is not retried forever: an empty "generated" row would
-			// break image serving, so skip instead.
+			if errors.Is(err, catalog.ErrFrameFailed) {
+				recorded++
+			}
 			continue
 		}
 		done++
@@ -302,7 +321,8 @@ func (p *Pipeline) runThumbnails(ctx context.Context, q *jobs.Queue, db *sql.DB,
 	if done > 0 {
 		p.notify(libraryID)
 	}
-	if len(items) == batch && done > 0 {
+	// Recorded failures drop out of the next batch, so it moves on past them.
+	if len(items) == batch && done+recorded > 0 {
 		if _, err := q.Enqueue(ctx, jobs.KindThumbnails, map[string]any{"continue": true}); err != nil {
 			p.Logger.Warn("enqueue thumbnails", "error", err)
 		}

@@ -21,6 +21,9 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+// maxEXIFBytes is as far into a file as EXIF is looked for.
+const maxEXIFBytes = 64 << 20
+
 // MediaInfo holds the extracted metadata for one media file.
 type MediaInfo struct {
 	// Image dimensions (0 if not applicable or not extractable).
@@ -79,7 +82,8 @@ func ExtractFromReader(r io.ReadSeeker) (*MediaInfo, error) {
 	}
 
 	// --- Pass 2: EXIF ---
-	x, err := exif.Decode(r)
+	// Bounded: for a TIFF-based file the decoder reads everything it is given.
+	x, err := exif.Decode(io.LimitReader(r, maxEXIFBytes))
 	if err != nil {
 		// Non-fatal: many files (PNG, video, plain files) have no EXIF.
 		return info, nil

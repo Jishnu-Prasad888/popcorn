@@ -36,6 +36,30 @@ jobs:
       - name: Build binary (without embedded web assets)
         run: go build ./cmd/popcorn
 
+  arm64:
+    name: Backend on arm64 (vet, test)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: go vet
+        run: go vet ./cmd/... ./internal/...
+      - name: go test
+        run: go test -race ./cmd/... ./internal/...
+
+  vulncheck:
+    name: Known vulnerabilities (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./cmd/... ./internal/...
+
   frontend:
     name: Frontend (format, lint, typecheck, test, build)
     runs-on: ubuntu-latest

@@ -4,8 +4,10 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -77,7 +79,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = pool.Close() }()
+	defer func() {
+		// Keeps the query planner's statistics current for the next run.
+		if _, err := pool.Exec(`PRAGMA optimize`); err != nil {
+			logger.Warn("optimize database", "error", err)
+		}
+		_ = pool.Close()
+	}()
 
 	if err := db.Migrate(pool); err != nil {
 		return fmt.Errorf("apply database migrations: %w", err)
@@ -92,6 +100,7 @@ func run() error {
 		return err
 	}
 	cancelPrune()
+	go pruneDaily(ctx, logger, pool, authSvc, auditSvc)
 
 	// Resource-based authorization (ADR-0005): grants and public shares over
 	// registered libraries. Backed by the server database and audit log.
@@ -145,6 +154,7 @@ func run() error {
 	transcoder := stream.NewTranscoder(stream.Config{
 		MaxTranscodes: cfg.MaxTranscodes, VideoEncoder: cfg.VideoEncoder,
 		Preset: cfg.TranscodePreset, HWDevice: cfg.HWDevice,
+		HLSDir: cfg.HLSDir, HLSMaxBytes: int64(cfg.HLSMaxMB) << 20,
 	}, logger)
 
 	// Recover persisted scan and media-processing jobs after a restart:
@@ -202,6 +212,8 @@ func run() error {
 		Keys:           keys,
 		SecureCookies:  cfg.CookieSecure,
 		MaxUploadBytes: cfg.MaxUploadBytes,
+		TrustedProxies: cfg.TrustedProxyPrefixes(),
+		MetricsToken:   cfg.MetricsToken,
 		// On-demand thumbnails share the CPU budget of background processing.
 		ThumbnailWorkers: cfg.MediaWorkers,
 		WebUI:            webHandler,
@@ -245,11 +257,43 @@ func run() error {
 	// Flip /ready to 503 before draining so proxies and orchestrators stop
 	// sending new traffic while in-flight requests finish.
 	api.MarkNotReady()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("graceful shutdown: %w", err)
+	// Streams last as long as the film, so they are ended rather than waited
+	// for. Again after draining, for any that started meanwhile.
+	transcoder.StopAll()
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		_ = srv.Close() // cut what is left, and clean up all the same
+		shutdownErr = fmt.Errorf("graceful shutdown: %w", shutdownErr)
 	}
 	transcoder.StopAll()
+	workCtx, cancelWork := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelWork()
+	idxManager.Close(workCtx)
 	librarydb.CloseShared()
 	logger.Info("server stopped")
-	return nil
+	return shutdownErr
+}
+
+// pruneDaily keeps the server database from growing without bound on a server
+// that runs for months.
+func pruneDaily(ctx context.Context, logger *slog.Logger, pool *sql.DB, authSvc *auth.Service, auditSvc *audit.Service) {
+	t := time.NewTicker(24 * time.Hour)
+	defer t.Stop()
+	for {
+		now := time.Now().UTC()
+		if err := authSvc.PruneExpired(ctx, now); err != nil && ctx.Err() == nil {
+			logger.Warn("prune sessions", "error", err)
+		}
+		if err := auditSvc.Prune(ctx, now.Add(-audit.Retention)); err != nil && ctx.Err() == nil {
+			logger.Warn("prune audit log", "error", err)
+		}
+		if _, err := pool.ExecContext(ctx, `PRAGMA optimize=0x10002`); err != nil && ctx.Err() == nil {
+			logger.Warn("optimize database", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

@@ -61,6 +61,26 @@ After the walk, all indexed entries that were not visited are marked `missing`.
 Missing entries retain all application-level data (tags, album memberships,
 memories, permissions).
 
+A file is only marked missing when the scan could tell it is gone:
+
+- an unreadable library root, or a `.popcorn` that vanishes mid-scan, fails the
+  scan;
+- files under a folder that could not be read are left as they were;
+- a walk that finds no file at all, in a library that held two or more, is taken
+  for an empty mount point and marks nothing.
+
+Only rows that changed are written, and the follow-up work (catalog sync,
+probes, thumbnails, photo details) runs only when the index changed, on a
+manual scan, at start-up, or after six hours.
+
+## Watching for changes
+
+With automatic scanning on, Linux and Windows watch the library folders
+(inotify) and scan about 10 seconds after they go quiet. The periodic scan
+remains for what watching cannot see: network shares, and libraries with more
+folders than the system's watch limit (`fs.inotify.max_user_watches`), which
+fall back to it with a warning in the log.
+
 ## Move detection
 
 When a new path is discovered, its SHA-256 hash is looked up in the index. If
@@ -109,8 +129,10 @@ queued → running → completed
               └──→ cancelled
 ```
 
-Jobs survive process restarts: any `running` job found at startup is reset to
-`queued`. Workers use exponential backoff for retries (10 s × 3 × attempt).
+Jobs survive process restarts: any `running` job found when a library's worker
+starts is reset to `queued`. Workers use exponential backoff for retries (10 s ×
+3 × attempt). A job that used up its retries can be queued again after six
+hours. Completed jobs are deleted after a day, failed ones after a week.
 
 ## HTTP API
 

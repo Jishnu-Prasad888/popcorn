@@ -291,12 +291,24 @@ func (s *Store) GenerateArtwork(ctx context.Context, root, popcornDir, itemType,
 	if err != nil {
 		return err
 	}
+	// A background grab (not force) passes over versions that have already
+	// failed; a person asking gets to try again.
 	var f *FileInfo
 	for i := range files {
-		if files[i].Status == "present" {
-			f = &files[i]
-			break
+		if files[i].Status != "present" {
+			continue
 		}
+		if !force {
+			failed, err := s.frameFailed(ctx, files[i].ID)
+			if err != nil {
+				return err
+			}
+			if failed {
+				continue
+			}
+		}
+		f = &files[i]
+		break
 	}
 	if f == nil {
 		return invalid("no playable file")
@@ -313,8 +325,17 @@ func (s *Store) GenerateArtwork(ctx context.Context, root, popcornDir, itemType,
 	}
 	rel := ArtworkRelPath(itemType, itemID, kind+"-frame", ".jpg")
 	dest := filepath.Join(popcornDir, filepath.FromSlash(rel))
-	if err := stream.Frame(ctx, filepath.Join(root, filepath.FromSlash(f.RelPath)), at, width, dest); err != nil {
-		return err
+	video := filepath.Join(root, filepath.FromSlash(f.RelPath))
+	if err := stream.Frame(ctx, video, at, width, dest); err != nil {
+		// Only the file is to blame when the run was not cut short and the
+		// file is there to be read.
+		if _, statErr := os.Stat(video); ctx.Err() != nil || statErr != nil {
+			return err
+		}
+		if rerr := s.recordFrameFailure(ctx, f.ID); rerr != nil {
+			return errors.Join(err, rerr)
+		}
+		return fmt.Errorf("%w: %w", ErrFrameFailed, err)
 	}
 	src := "generated"
 	if force {
@@ -331,6 +352,34 @@ func (s *Store) GenerateArtwork(ctx context.Context, root, popcornDir, itemType,
 	return nil
 }
 
+// ErrFrameFailed marks a frame grab that failed and was recorded, so it will
+// not be tried again until the file changes.
+var ErrFrameFailed = errors.New("could not take a picture from the video")
+
+// frameWorks is true for a present video file (indexed_files f) with a known
+// duration whose current version has not failed a frame grab.
+const frameWorks = `f.status = 'present' AND v.duration_secs > 0 AND NOT EXISTS (
+	SELECT 1 FROM frame_failures x WHERE x.file_id = f.id
+	 AND x.size_bytes = f.size_bytes AND x.mod_time = f.mod_time)`
+
+func (s *Store) frameFailed(ctx context.Context, fileID string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM frame_failures x JOIN indexed_files f ON f.id = x.file_id
+		 WHERE f.id = ? AND x.size_bytes = f.size_bytes AND x.mod_time = f.mod_time`, fileID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) recordFrameFailure(ctx context.Context, fileID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO frame_failures (file_id, size_bytes, mod_time, failed_at)
+		 SELECT id, size_bytes, mod_time, ? FROM indexed_files WHERE id = ?`, now(), fileID)
+	return err
+}
+
 // MissingThumbnails lists episodes without a thumbnail and movies without a
 // poster, which get a frame grabbed from the video.
 func (s *Store) MissingThumbnails(ctx context.Context, limit int) ([]ItemRef, error) {
@@ -338,12 +387,14 @@ func (s *Store) MissingThumbnails(ctx context.Context, limit int) ([]ItemRef, er
 		SELECT 'episode', e.id FROM episodes e WHERE NOT EXISTS (
 			SELECT 1 FROM artwork a WHERE a.item_type = 'episode' AND a.item_id = e.id AND a.kind = 'thumb')
 		  AND EXISTS (SELECT 1 FROM episode_files ef JOIN video_files v ON v.file_id = ef.file_id
-		              WHERE ef.episode_id = e.id AND v.duration_secs > 0)
+		              JOIN indexed_files f ON f.id = ef.file_id
+		              WHERE ef.episode_id = e.id AND `+frameWorks+`)
 		UNION ALL
 		SELECT 'movie', m.id FROM movies m WHERE m.match_status IN ('failed') AND NOT EXISTS (
 			SELECT 1 FROM artwork a WHERE a.item_type = 'movie' AND a.item_id = m.id AND a.kind IN ('poster', 'backdrop'))
 		  AND EXISTS (SELECT 1 FROM movie_files mf JOIN video_files v ON v.file_id = mf.file_id
-		              WHERE mf.movie_id = m.id AND v.duration_secs > 0)
+		              JOIN indexed_files f ON f.id = mf.file_id
+		              WHERE mf.movie_id = m.id AND `+frameWorks+`)
 		LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -567,6 +618,7 @@ func pruneEmpty(ctx context.Context, tx *sql.Tx) error {
 		`DELETE FROM episodes WHERE id NOT IN (SELECT episode_id FROM episode_files)`,
 		`DELETE FROM seasons WHERE id NOT IN (SELECT season_id FROM episodes)`,
 		`DELETE FROM shows WHERE id NOT IN (SELECT show_id FROM episodes)`,
+		`DELETE FROM credits WHERE item_type = 'episode' AND item_id NOT IN (SELECT id FROM episodes)`,
 	} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
 			return err

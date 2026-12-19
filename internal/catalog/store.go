@@ -20,6 +20,8 @@ var ErrNotFound = errors.New("not found")
 type Store struct {
 	db    *sql.DB
 	libID string
+	// hidden is an SQL list of file ids to leave out, "" for none. See Hiding.
+	hidden string
 }
 
 // NewStore returns a Store over an open library database.
@@ -75,9 +77,13 @@ func languageArgs(lang string) (short, long string) {
 
 func (f Filter) itemConds(itemType, alias string) *whereBuilder {
 	w := &whereBuilder{}
+	if f.IDs != nil {
+		ids, _ := json.Marshal(f.IDs)
+		w.add(alias+".id IN (SELECT value FROM json_each(?))", string(ids))
+	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		like := "%" + escapeLike(q) + "%"
-		w.add("("+alias+".title LIKE ? ESCAPE '\\' OR "+alias+".original_title LIKE ? ESCAPE '\\')", like, like)
+		cond, args := matchText(alias+".title || ' ' || COALESCE("+alias+".original_title, '')", q)
+		w.add(cond, args...)
 	}
 	if f.Genre != "" {
 		w.add(`EXISTS (SELECT 1 FROM json_each(`+alias+`.genres) WHERE value = ? COLLATE NOCASE)`, f.Genre)
@@ -113,33 +119,75 @@ func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
+// Keys lists the movies or shows matching f with only what choosing, ordering
+// and paging them needs: no overview, tagline, original title or content
+// rating, and of the artwork only whether there is a backdrop. Overview is "1"
+// when the item has one. Fetch the cards of the chosen page with Filter.IDs.
+func (s *Store) Keys(ctx context.Context, itemType string, f Filter) ([]Card, error) {
+	if itemType == "show" {
+		return s.shows(ctx, f, true)
+	}
+	return s.movies(ctx, f, true)
+}
+
+// cardText returns the columns of the parts of a card that Keys leaves out.
+func cardText(itemType, alias string, keys bool) (originalTitle, contentRating, overview, tagline, art string) {
+	art = "(SELECT GROUP_CONCAT(kind) FROM artwork a WHERE a.item_type = '" + itemType + "' AND a.item_id = " + alias + ".id"
+	if keys {
+		return "''", "''", "CASE WHEN " + alias + ".overview != '' THEN '1' ELSE '' END", "''", art + " AND a.kind = 'backdrop')"
+	}
+	return "COALESCE(" + alias + ".original_title, '')", "COALESCE(" + alias + ".content_rating, '')",
+		"COALESCE(" + alias + ".overview, '')", "COALESCE(" + alias + ".tagline, '')", art + ")"
+}
+
+// conds is itemConds with the conditions that differ between movies and shows.
+func (f Filter) conds(itemType, alias string) *whereBuilder {
+	w := f.itemConds(itemType, alias)
+	if itemType == "show" && f.Category != "" {
+		w.add(alias+".category = ?", f.Category)
+	}
+	if f.Language == "" {
+		return w
+	}
+	short, long := languageArgs(f.Language)
+	files := `movie_files lmf JOIN media_streams ls
+			ON ls.file_id = lmf.file_id WHERE lmf.movie_id = ` + alias + `.id`
+	if itemType == "show" {
+		files = `episodes le JOIN episode_files lef
+			ON lef.episode_id = le.id JOIN media_streams ls ON ls.file_id = lef.file_id
+			WHERE le.show_id = ` + alias + `.id`
+	}
+	w.add(`(`+alias+`.original_language = ? OR EXISTS (SELECT 1 FROM `+files+` AND ls.kind = 'audio' AND ls.language = ?))`,
+		short, long)
+	return w
+}
+
 // Movies lists the library's movies matching f.
 func (s *Store) Movies(ctx context.Context, f Filter) ([]Card, error) {
-	w := f.itemConds("movie", "m")
+	return s.movies(ctx, f, false)
+}
+
+func (s *Store) movies(ctx context.Context, f Filter, keys bool) ([]Card, error) {
+	w := f.conds("movie", "m")
 	having := ""
 	var havingArgs []any
-	if f.Language != "" {
-		short, long := languageArgs(f.Language)
-		w.add(`(m.original_language = ? OR EXISTS (SELECT 1 FROM movie_files lmf JOIN media_streams ls
-			ON ls.file_id = lmf.file_id WHERE lmf.movie_id = m.id AND ls.kind = 'audio' AND ls.language = ?))`,
-			short, long)
-	}
 	if lo, hi, ok := resolutionRange(f.Resolution); ok {
 		having = " HAVING MAX(COALESCE(v.height, 0)) BETWEEN ? AND ?"
 		havingArgs = append(havingArgs, lo, hi)
 	}
-	q := `SELECT m.id, m.title, COALESCE(m.original_title, ''), m.sort_title, COALESCE(m.year, 0),
+	original, contentRating, overview, tagline, art := cardText("movie", "m", keys)
+	q := `SELECT m.id, m.title, ` + original + `, m.sort_title, COALESCE(m.year, 0),
 			COALESCE(m.release_date, ''), COALESCE(m.rating, 0), COALESCE(m.imdb_rating, 0),
-			COALESCE(m.runtime_mins, 0), m.genres, COALESCE(m.content_rating, ''), COALESCE(m.overview, ''),
-			COALESCE(m.tagline, ''), m.added_at, m.updated_at, m.artwork_version, m.match_status,
-			(SELECT GROUP_CONCAT(kind) FROM artwork a WHERE a.item_type = 'movie' AND a.item_id = m.id),
+			COALESCE(m.runtime_mins, 0), m.genres, ` + contentRating + `, ` + overview + `,
+			` + tagline + `, m.added_at, m.updated_at, m.artwork_version, m.match_status,
+			` + art + `,
 			MAX(COALESCE(v.height, 0)), SUM(f.size_bytes), MAX(COALESCE(v.duration_secs, 0)),
 			COUNT(f.id), SUM(f.status = 'present')
 		FROM movies m
 		JOIN movie_files mf ON mf.movie_id = m.id
-		JOIN indexed_files f ON f.id = mf.file_id AND f.status != 'deleted'
+		JOIN indexed_files f ON f.id = mf.file_id AND f.status != 'deleted'` + s.shown("f.id") + `
 		LEFT JOIN video_files v ON v.file_id = f.id
-		WHERE 1 = 1` + w.sql() + ` GROUP BY m.id` + having
+		WHERE 1 = 1` + w.sql() + ` GROUP BY m.id` + having + ` ORDER BY m.id`
 	rows, err := s.db.QueryContext(ctx, q, append(w.args, havingArgs...)...)
 	if err != nil {
 		return nil, err
@@ -168,35 +216,31 @@ func (s *Store) Movies(ctx context.Context, f Filter) ([]Card, error) {
 
 // Shows lists the library's shows matching f.
 func (s *Store) Shows(ctx context.Context, f Filter) ([]Card, error) {
-	w := f.itemConds("show", "sh")
-	if f.Category != "" {
-		w.add("sh.category = ?", f.Category)
-	}
-	if f.Language != "" {
-		short, long := languageArgs(f.Language)
-		w.add(`(sh.original_language = ? OR EXISTS (SELECT 1 FROM episodes le JOIN episode_files lef
-			ON lef.episode_id = le.id JOIN media_streams ls ON ls.file_id = lef.file_id
-			WHERE le.show_id = sh.id AND ls.kind = 'audio' AND ls.language = ?))`, short, long)
-	}
+	return s.shows(ctx, f, false)
+}
+
+func (s *Store) shows(ctx context.Context, f Filter, keys bool) ([]Card, error) {
+	w := f.conds("show", "sh")
 	having := ""
 	var havingArgs []any
 	if lo, hi, ok := resolutionRange(f.Resolution); ok {
 		having = " HAVING MAX(COALESCE(v.height, 0)) BETWEEN ? AND ?"
 		havingArgs = append(havingArgs, lo, hi)
 	}
-	q := `SELECT sh.id, sh.title, COALESCE(sh.original_title, ''), sh.sort_title, COALESCE(sh.year, 0),
+	original, contentRating, overview, tagline, art := cardText("show", "sh", keys)
+	q := `SELECT sh.id, sh.title, ` + original + `, sh.sort_title, COALESCE(sh.year, 0),
 			COALESCE(sh.first_air_date, ''), COALESCE(sh.rating, 0), COALESCE(sh.imdb_rating, 0), sh.genres,
-			COALESCE(sh.content_rating, ''), COALESCE(sh.overview, ''), COALESCE(sh.tagline, ''), sh.category,
+			` + contentRating + `, ` + overview + `, ` + tagline + `, sh.category,
 			sh.added_at, sh.updated_at, sh.artwork_version, sh.match_status,
-			(SELECT GROUP_CONCAT(kind) FROM artwork a WHERE a.item_type = 'show' AND a.item_id = sh.id),
+			` + art + `,
 			MAX(COALESCE(v.height, 0)), SUM(f.size_bytes),
 			COUNT(DISTINCT e.season_id), COUNT(DISTINCT e.id), SUM(f.status = 'present')
 		FROM shows sh
 		JOIN episodes e ON e.show_id = sh.id
 		JOIN episode_files ef ON ef.episode_id = e.id
-		JOIN indexed_files f ON f.id = ef.file_id AND f.status != 'deleted'
+		JOIN indexed_files f ON f.id = ef.file_id AND f.status != 'deleted'` + s.shown("f.id") + `
 		LEFT JOIN video_files v ON v.file_id = f.id
-		WHERE 1 = 1` + w.sql() + ` GROUP BY sh.id` + having
+		WHERE 1 = 1` + w.sql() + ` GROUP BY sh.id` + having + ` ORDER BY sh.id`
 	rows, err := s.db.QueryContext(ctx, q, append(w.args, havingArgs...)...)
 	if err != nil {
 		return nil, err
@@ -223,7 +267,10 @@ func (s *Store) Shows(ctx context.Context, f Filter) ([]Card, error) {
 	return out, rows.Err()
 }
 
-const episodeCardSelect = `SELECT e.id, e.show_id, sh.title, e.season_id, e.season_number, e.episode_number,
+// episodeSelect selects episode cards; add conditions after its WHERE.
+func (s *Store) episodeSelect() string {
+	x := s.shown("ef2.file_id")
+	return `SELECT e.id, e.show_id, sh.title, e.season_id, e.season_number, e.episode_number,
 		COALESCE(e.episode_end, 0), COALESCE(e.title, ''), COALESCE(e.overview, ''), COALESCE(e.air_date, ''),
 		COALESCE(e.runtime_mins, 0), COALESCE(e.rating, 0), e.added_at, e.updated_at, e.artwork_version,
 		(SELECT GROUP_CONCAT(kind) FROM artwork a WHERE a.item_type = 'episode' AND a.item_id = e.id),
@@ -231,15 +278,17 @@ const episodeCardSelect = `SELECT e.id, e.show_id, sh.title, e.season_id, e.seas
 		(SELECT GROUP_CONCAT(kind) FROM artwork a WHERE a.item_type = 'show' AND a.item_id = sh.id),
 		sh.genres, COALESCE(sh.content_rating, ''), sh.category, e.sort_order,
 		(SELECT MAX(COALESCE(v.height, 0)) FROM episode_files ef2 LEFT JOIN video_files v ON v.file_id = ef2.file_id
-		  WHERE ef2.episode_id = e.id),
+		  WHERE ef2.episode_id = e.id` + x + `),
 		(SELECT MAX(COALESCE(v.duration_secs, 0)) FROM episode_files ef2 LEFT JOIN video_files v ON v.file_id = ef2.file_id
-		  WHERE ef2.episode_id = e.id),
+		  WHERE ef2.episode_id = e.id` + x + `),
 		(SELECT COUNT(*) FROM episode_files ef2 JOIN indexed_files f ON f.id = ef2.file_id
-		  WHERE ef2.episode_id = e.id AND f.status = 'present'),
+		  WHERE ef2.episode_id = e.id AND f.status = 'present'` + x + `),
 		(SELECT COALESCE(SUM(f.size_bytes), 0) FROM episode_files ef2 JOIN indexed_files f ON f.id = ef2.file_id
-		  WHERE ef2.episode_id = e.id AND f.status != 'deleted')
+		  WHERE ef2.episode_id = e.id AND f.status != 'deleted'` + x + `)
 	FROM episodes e JOIN shows sh ON sh.id = e.show_id
-	JOIN seasons se ON se.id = e.season_id`
+	JOIN seasons se ON se.id = e.season_id
+		WHERE ` + s.visible("episode", "e.id")
+}
 
 func (s *Store) scanEpisodeCards(rows *sql.Rows) ([]Card, []int, error) {
 	defer func() { _ = rows.Close() }()
@@ -302,6 +351,53 @@ func itoa(n int) string {
 // a show/season when showID/seasonID are given. Ordered by season then
 // episode order.
 func (s *Store) Episodes(ctx context.Context, showID, seasonID, query string) ([]Card, error) {
+	return s.episodes(ctx, showID, seasonID, query, -1)
+}
+
+// SearchEpisodes is the first limit episodes matching query: by title and
+// code first ("dark secrets", "dark s01e02"), then by overview. Naming only
+// the show does not list its episodes; the show itself matches that.
+func (s *Store) SearchEpisodes(ctx context.Context, query string, limit int) ([]Card, error) {
+	ws := words(query)
+	if len(ws) == 0 {
+		return nil, nil
+	}
+	const code = `'s' || printf('%02d', e.season_number) || 'e' || printf('%02d', e.episode_number)`
+	all, allArgs := allWords("sh.title || ' ' || COALESCE(e.title, '') || ' ' || "+code, ws)
+	show, showArgs := allWords("sh.title", ws)
+	byName := "(" + all + " AND NOT " + show + ")"
+	nameArgs := append(append([]any{}, allArgs...), showArgs...)
+
+	cond, args := byName, append([]any{}, nameArgs...)
+	// Short words are in nearly every overview.
+	if phrase := strings.Join(ws, " "); len(phrase) >= 4 {
+		cond = "(" + byName + " OR popcorn_fold(e.overview) LIKE ?)"
+		args = append(args, "%"+phrase+"%")
+	}
+	args = append(append(args, nameArgs...), limit)
+	rows, err := s.db.QueryContext(ctx, s.episodeSelect()+" AND "+cond+
+		" ORDER BY "+byName+" DESC, sh.title, se.sort_order, se.season_number, e.sort_order, e.episode_number LIMIT ?",
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	cards, _, err := s.scanEpisodeCards(rows)
+	return cards, err
+}
+
+// EpisodeCards returns the cards of the episodes with these ids, in no
+// particular order. Ids that are gone are left out.
+func (s *Store) EpisodeCards(ctx context.Context, ids []string) ([]Card, error) {
+	b, _ := json.Marshal(ids)
+	rows, err := s.db.QueryContext(ctx, s.episodeSelect()+` AND e.id IN (SELECT value FROM json_each(?))`, string(b))
+	if err != nil {
+		return nil, err
+	}
+	cards, _, err := s.scanEpisodeCards(rows)
+	return cards, err
+}
+
+func (s *Store) episodes(ctx context.Context, showID, seasonID, query string, limit int) ([]Card, error) {
 	w := &whereBuilder{}
 	if showID != "" {
 		w.add("e.show_id = ?", showID)
@@ -313,8 +409,8 @@ func (s *Store) Episodes(ctx context.Context, showID, seasonID, query string) ([
 		like := "%" + escapeLike(query) + "%"
 		w.add("(e.title LIKE ? ESCAPE '\\' OR e.overview LIKE ? ESCAPE '\\')", like, like)
 	}
-	rows, err := s.db.QueryContext(ctx, episodeCardSelect+` WHERE 1 = 1`+w.sql()+
-		` ORDER BY se.sort_order, se.season_number, e.sort_order, e.episode_number`, w.args...)
+	rows, err := s.db.QueryContext(ctx, s.episodeSelect()+w.sql()+
+		` ORDER BY se.sort_order, se.season_number, e.sort_order, e.episode_number LIMIT ?`, append(w.args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +420,7 @@ func (s *Store) Episodes(ctx context.Context, showID, seasonID, query string) ([
 
 // RecentEpisodes lists the newest episodes added.
 func (s *Store) RecentEpisodes(ctx context.Context, limit int) ([]Card, error) {
-	rows, err := s.db.QueryContext(ctx, episodeCardSelect+` ORDER BY e.added_at DESC LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, s.episodeSelect()+` ORDER BY e.added_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +430,7 @@ func (s *Store) RecentEpisodes(ctx context.Context, limit int) ([]Card, error) {
 
 // EpisodeCard returns one episode's card.
 func (s *Store) EpisodeCard(ctx context.Context, id string) (*Card, error) {
-	rows, err := s.db.QueryContext(ctx, episodeCardSelect+` WHERE e.id = ?`, id)
+	rows, err := s.db.QueryContext(ctx, s.episodeSelect()+` AND e.id = ?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -350,16 +446,14 @@ func (s *Store) EpisodeCard(ctx context.Context, id string) (*Card, error) {
 
 // MovieCard returns one movie's card.
 func (s *Store) MovieCard(ctx context.Context, id string) (*Card, error) {
-	cards, err := s.Movies(ctx, Filter{})
+	cards, err := s.Movies(ctx, Filter{IDs: []string{id}})
 	if err != nil {
 		return nil, err
 	}
-	for i := range cards {
-		if cards[i].ID == id {
-			return &cards[i], nil
-		}
+	if len(cards) == 0 {
+		return nil, ErrNotFound
 	}
-	return nil, ErrNotFound
+	return &cards[0], nil
 }
 
 func (s *Store) credits(ctx context.Context, itemType, itemID string) ([]Credit, error) {
@@ -396,7 +490,7 @@ func (s *Store) Files(ctx context.Context, itemType, itemID string) ([]FileInfo,
 			v.probed_at IS NOT NULL, COALESCE(v.chapters, '[]')
 		FROM `+table+` x JOIN indexed_files f ON f.id = x.file_id
 		LEFT JOIN video_files v ON v.file_id = f.id
-		WHERE x.`+col+` = ? AND f.status != 'deleted'
+		WHERE x.`+col+` = ? AND f.status != 'deleted'`+s.shown("f.id")+`
 		ORDER BY f.status = 'present' DESC, x.position, COALESCE(v.height, 0) DESC, f.size_bytes DESC`, itemID)
 	if err != nil {
 		return nil, err
@@ -548,16 +642,14 @@ func (s *Store) Movie(ctx context.Context, id string) (*Movie, error) {
 
 // ShowCard returns one show's card.
 func (s *Store) ShowCard(ctx context.Context, id string) (*Card, error) {
-	cards, err := s.Shows(ctx, Filter{})
+	cards, err := s.Shows(ctx, Filter{IDs: []string{id}})
 	if err != nil {
 		return nil, err
 	}
-	for i := range cards {
-		if cards[i].ID == id {
-			return &cards[i], nil
-		}
+	if len(cards) == 0 {
+		return nil, ErrNotFound
 	}
-	return nil, ErrNotFound
+	return &cards[0], nil
 }
 
 // Show returns a show's detail with its seasons.
@@ -600,8 +692,9 @@ func (s *Store) Seasons(ctx context.Context, showID string) ([]Season, error) {
 			COALESCE(se.overview, ''), COALESCE(se.air_date, ''), COALESCE(se.episode_total, 0), se.sort_order,
 			se.artwork_version, se.locked_fields,
 			(SELECT GROUP_CONCAT(kind) FROM artwork a WHERE a.item_type = 'season' AND a.item_id = se.id),
-			(SELECT COUNT(*) FROM episodes e WHERE e.season_id = se.id)
-		FROM seasons se WHERE se.show_id = ? ORDER BY se.sort_order, se.season_number`, showID)
+			(SELECT COUNT(*) FROM episodes e WHERE e.season_id = se.id AND `+s.visible("episode", "e.id")+`)
+		FROM seasons se WHERE se.show_id = ? AND `+s.visible("season", "se.id")+`
+		ORDER BY se.sort_order, se.season_number`, showID)
 	if err != nil {
 		return nil, err
 	}
@@ -695,7 +788,8 @@ func (s *Store) Episode(ctx context.Context, id string) (*Episode, error) {
 // order, then episode order; specials last unless rearranged).
 func (s *Store) EpisodeOrder(ctx context.Context, showID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT e.id FROM episodes e JOIN seasons se ON se.id = e.season_id
-		WHERE e.show_id = ? ORDER BY se.sort_order, se.season_number, e.sort_order, e.episode_number`, showID)
+		WHERE e.show_id = ? AND `+s.visible("episode", "e.id")+`
+		ORDER BY se.sort_order, se.season_number, e.sort_order, e.episode_number`, showID)
 	if err != nil {
 		return nil, err
 	}
@@ -716,7 +810,8 @@ func (s *Store) EpisodeOrder(ctx context.Context, showID string) ([]string, erro
 // from a regular episode.
 func (s *Store) AdjacentEpisodes(ctx context.Context, showID, id string) (prev, next string, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT e.id, e.season_number FROM episodes e JOIN seasons se ON se.id = e.season_id
-		WHERE e.show_id = ? ORDER BY se.sort_order, se.season_number, e.sort_order, e.episode_number`, showID)
+		WHERE e.show_id = ? AND `+s.visible("episode", "e.id")+`
+		ORDER BY se.sort_order, se.season_number, e.sort_order, e.episode_number`, showID)
 	if err != nil {
 		return "", "", err
 	}
@@ -805,11 +900,11 @@ func (s *Store) Person(ctx context.Context, id string) (*Person, error) {
 	if err != nil {
 		return nil, err
 	}
-	guest := map[string]bool{}
+	guest := []string{}
 	for rows.Next() {
 		var sid string
 		if err := rows.Scan(&sid); err == nil {
-			guest[sid] = true
+			guest = append(guest, sid)
 		}
 	}
 	_ = rows.Close()
@@ -818,12 +913,12 @@ func (s *Store) Person(ctx context.Context, id string) (*Person, error) {
 		have[c.ID] = true
 	}
 	if len(guest) > 0 {
-		all, err := s.Shows(ctx, Filter{})
+		guests, err := s.Shows(ctx, Filter{IDs: guest})
 		if err != nil {
 			return nil, err
 		}
-		for _, c := range all {
-			if guest[c.ID] && !have[c.ID] {
+		for _, c := range guests {
+			if !have[c.ID] {
 				shows = append(shows, c)
 			}
 		}
@@ -849,6 +944,18 @@ func (s *Store) Person(ctx context.Context, id string) (*Person, error) {
 			continue
 		}
 		p.Roles[itemID] = append(p.Roles[itemID], label)
+	}
+	if s.hidden != "" {
+		// Roles are keyed by item id: keep none for items left out above.
+		listed := map[string]bool{}
+		for _, c := range p.Items {
+			listed[c.ID] = true
+		}
+		for id := range p.Roles {
+			if !listed[id] {
+				delete(p.Roles, id)
+			}
+		}
 	}
 	return p, rows.Err()
 }
@@ -884,10 +991,10 @@ type PersonHit struct {
 
 // SearchPeople finds cast and crew by name.
 func (s *Store) SearchPeople(ctx context.Context, q string, limit int) ([]PersonHit, error) {
-	like := "%" + escapeLike(q) + "%"
+	match, args := matchText("p.name", q)
 	rows, err := s.db.QueryContext(ctx, `SELECT p.id, p.name, COALESCE(p.profile_url, ''),
-			(SELECT COUNT(*) FROM credits c WHERE c.person_id = p.id AND c.item_type != 'episode') AS n
-		FROM people p WHERE p.name LIKE ? ESCAPE '\' ORDER BY n DESC, p.name LIMIT ?`, like, limit)
+			(SELECT COUNT(*) FROM credits c WHERE c.person_id = p.id AND c.item_type != 'episode'`+s.visibleCredits()+`) AS n
+		FROM people p WHERE `+match+` ORDER BY n DESC, p.name LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -905,6 +1012,15 @@ func (s *Store) SearchPeople(ctx context.Context, q string, limit int) ([]Person
 	return out, rows.Err()
 }
 
+// visibleCredits leaves out credits on movies and shows that are hidden.
+func (s *Store) visibleCredits() string {
+	if s.hidden == "" {
+		return ""
+	}
+	return " AND CASE c.item_type WHEN 'movie' THEN " + s.visible("movie", "c.item_id") +
+		" ELSE " + s.visible("show", "c.item_id") + " END"
+}
+
 // Facets are the values a library's filters can offer.
 type Facets struct {
 	Genres    []string `json:"genres"`
@@ -915,10 +1031,12 @@ type Facets struct {
 
 // Facets lists genres, years, languages and studios present in the library.
 func (s *Store) Facets(ctx context.Context, itemType string) (*Facets, error) {
-	table := "movies"
+	table, kind := "movies", "movie"
 	if itemType == "show" {
-		table = "shows"
+		table, kind = "shows", "show"
 	}
+	// from is the table without the items that are hidden.
+	from := "(SELECT * FROM " + table + " i WHERE " + s.visible(kind, "i.id") + ")"
 	f := &Facets{Genres: []string{}, Years: []int{}, Languages: []string{}, Studios: []string{}}
 	collect := func(q string, fn func(*sql.Rows) error) error {
 		rows, err := s.db.QueryContext(ctx, q)
@@ -945,13 +1063,13 @@ func (s *Store) Facets(ctx context.Context, itemType string) (*Facets, error) {
 			return nil
 		}
 	}
-	if err := collect(`SELECT DISTINCT j.value FROM `+table+` t, json_each(t.genres) j ORDER BY j.value`, str(&f.Genres)); err != nil {
+	if err := collect(`SELECT DISTINCT j.value FROM `+from+` t, json_each(t.genres) j ORDER BY j.value`, str(&f.Genres)); err != nil {
 		return nil, err
 	}
-	if err := collect(`SELECT DISTINCT j.value FROM `+table+` t, json_each(t.studios) j ORDER BY j.value LIMIT 300`, str(&f.Studios)); err != nil {
+	if err := collect(`SELECT DISTINCT j.value FROM `+from+` t, json_each(t.studios) j ORDER BY j.value LIMIT 300`, str(&f.Studios)); err != nil {
 		return nil, err
 	}
-	if err := collect(`SELECT DISTINCT year FROM `+table+` WHERE year IS NOT NULL ORDER BY year DESC`, func(r *sql.Rows) error {
+	if err := collect(`SELECT DISTINCT year FROM `+from+` WHERE year IS NOT NULL ORDER BY year DESC`, func(r *sql.Rows) error {
 		var y int
 		if err := r.Scan(&y); err != nil {
 			return err
@@ -962,7 +1080,7 @@ func (s *Store) Facets(ctx context.Context, itemType string) (*Facets, error) {
 		return nil, err
 	}
 	langs := map[string]bool{}
-	if err := collect(`SELECT DISTINCT original_language FROM `+table+` WHERE original_language IS NOT NULL`, func(r *sql.Rows) error {
+	if err := collect(`SELECT DISTINCT original_language FROM `+from+` WHERE original_language IS NOT NULL`, func(r *sql.Rows) error {
 		var l string
 		if err := r.Scan(&l); err != nil {
 			return err
@@ -974,7 +1092,7 @@ func (s *Store) Facets(ctx context.Context, itemType string) (*Facets, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if err := collect(`SELECT DISTINCT language FROM media_streams WHERE kind = 'audio' AND language IS NOT NULL`, func(r *sql.Rows) error {
+	if err := collect(`SELECT DISTINCT language FROM media_streams WHERE kind = 'audio' AND language IS NOT NULL`+s.shown("file_id"), func(r *sql.Rows) error {
 		var l string
 		if err := r.Scan(&l); err != nil {
 			return err

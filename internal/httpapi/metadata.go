@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/auth"
@@ -302,6 +304,17 @@ func (s *Server) redirectToOriginal(w http.ResponseWriter, r *http.Request, f *m
 func (s *Server) makeRendition(r *http.Request, root, popcornDir string, f *media.File, kind rendition) (
 	modTime time.Time, have, stale, ok bool,
 ) {
+	absPath := filepath.Join(root, filepath.FromSlash(f.RelPath))
+	// A video ffmpeg failed on is not tried again until it changes: every
+	// visit to a grid would otherwise run it once more.
+	failure := failureKey{absPath, f.SizeBytes, f.ModTime.UnixNano()}
+	if f.MediaType == media.MediaTypeVideo && videoThumbFailures.recent(failure) {
+		mt, err := kind.modTime(popcornDir, f.ID)
+		if err != nil {
+			return time.Time{}, false, false, true
+		}
+		return mt, true, thumbStale(mt, f.ModTime), true
+	}
 	release, ok := s.thumbs.acquire(r.Context())
 	if !ok {
 		return time.Time{}, false, false, false
@@ -312,10 +325,17 @@ func (s *Server) makeRendition(r *http.Request, root, popcornDir string, f *medi
 	if mt, err := kind.modTime(popcornDir, f.ID); err == nil && !thumbStale(mt, f.ModTime) {
 		return mt, true, false, true
 	}
-	absPath := filepath.Join(root, filepath.FromSlash(f.RelPath))
-	if generated, err := kind.generate(absPath, popcornDir, f.ID, s.keys); err == nil && generated {
+	generated, genErr := kind.generate(absPath, popcornDir, f.ID, s.keys)
+	if genErr == nil && generated {
 		if mt, err := kind.modTime(popcornDir, f.ID); err == nil {
 			return mt, true, false, true
+		}
+	}
+	// A video ffmpeg cannot decode reports neither a thumbnail nor an error.
+	if !generated && f.MediaType == media.MediaTypeVideo && metadata.VideoFramesAvailable() {
+		// A missing file (an unplugged disk) says nothing about the video.
+		if _, err := os.Stat(absPath); err == nil {
+			videoThumbFailures.add(failure)
 		}
 	}
 	// Not made here: report what is there now — one the background worker
@@ -325,6 +345,42 @@ func (s *Server) makeRendition(r *http.Request, root, popcornDir string, f *medi
 		return time.Time{}, false, false, true
 	}
 	return mt, true, thumbStale(mt, f.ModTime), true
+}
+
+// failureKey names one version of a file.
+type failureKey struct {
+	path        string
+	size, mtime int64
+}
+
+// failureCache remembers, in memory, recent generation failures. An entry
+// expires so that a passing cause (a timeout on a busy Pi) is retried.
+type failureCache struct {
+	mu sync.Mutex
+	at map[failureKey]time.Time
+}
+
+const (
+	failureTTL = 6 * time.Hour
+	maxFailed  = 4096
+)
+
+var videoThumbFailures failureCache
+
+func (c *failureCache) recent(k failureKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	at, ok := c.at[k]
+	return ok && time.Since(at) < failureTTL
+}
+
+func (c *failureCache) add(k failureKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.at == nil || len(c.at) >= maxFailed {
+		c.at = map[failureKey]time.Time{}
+	}
+	c.at[k] = time.Now()
 }
 
 // thumbStale reports whether a thumbnail written at thumbMod predates the

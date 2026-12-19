@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jishnu-Prasad888/popcorn/internal/diskspace"
 	"github.com/Jishnu-Prasad888/popcorn/internal/sanitize"
 )
 
@@ -82,6 +83,8 @@ func (svc *Service) ListFolders(ctx context.Context, parent string) ([]*Folder, 
 	if err != nil {
 		return nil, err
 	}
+	// A listing goes without sizes rather than fail when they cannot be read.
+	stats, _ := svc.store.ChildStats(ctx, parent)
 	out := make([]*Folder, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
@@ -92,7 +95,7 @@ func (svc *Service) ListFolders(ctx context.Context, parent string) ([]*Folder, 
 			rel = parent + "/" + e.Name()
 		}
 		f := &Folder{ID: rel, RelPath: rel, Name: e.Name()}
-		if st, err := svc.store.StatsUnder(ctx, rel); err == nil {
+		if st, ok := stats[e.Name()]; ok {
 			f.FileCount, f.SizeBytes, f.ModTime = st.Count, st.SizeBytes, st.Latest
 		}
 		if f.ModTime.IsZero() {
@@ -204,7 +207,9 @@ func (svc *Service) WriteUpload(ctx context.Context, destRelPath string, src io.
 	defer func() { _ = os.Remove(tmpName) }()
 
 	limit := svc.MaxUploadBytes()
-	written, copyErr := io.Copy(tmp, io.LimitReader(src, limit+1))
+	// The length is unknown up front, so free space is checked as it streams.
+	dst := diskspace.NewWriter(tmp, filepath.Dir(abs))
+	written, copyErr := io.Copy(dst, io.LimitReader(src, limit+1))
 	closeErr := tmp.Close()
 	if copyErr != nil {
 		return nil, fmt.Errorf("stream upload: %w", copyErr)
@@ -332,6 +337,14 @@ func (svc *Service) Copy(ctx context.Context, srcRelPath, destRelPath string) (*
 		return nil, fmt.Errorf("open source for copy: %w", err)
 	}
 	defer func() { _ = src.Close() }()
+
+	info, err := src.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat source for copy: %w", err)
+	}
+	if err := diskspace.Check(filepath.Dir(destAbs), info.Size()); err != nil {
+		return nil, err
+	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(destAbs), ".popcorn-copy-*")
 	if err != nil {

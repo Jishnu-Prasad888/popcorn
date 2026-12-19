@@ -1,8 +1,8 @@
 # Search
 
-Implemented (Phase 9). Search is served by the per-library FTS5 virtual table
-(`fts_files`) over file paths, with a hardened query parser shared by file and
-memory search.
+Implemented (Phase 9). The per-library `fts_files` table this design relied on
+was removed: nothing queried it, and keeping it in step made folder moves and
+deletes quadratic. `GET /api/v1/search` searches the catalog instead.
 
 ## Endpoint
 

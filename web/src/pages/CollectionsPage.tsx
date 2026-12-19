@@ -46,6 +46,7 @@ import {
 } from '../api/media';
 import type { Card, PlaylistEntry } from '../api/media';
 import { useResource } from '../api/resources';
+import { artImage, SIZES } from '../lib/artwork';
 import { CardMenuArea } from '../components/media/CardMenuArea';
 import { CardGrid, SignalBar } from '../components/media/Cards';
 import { CollectionTile } from '../components/media/CollectionTile';
@@ -207,7 +208,7 @@ function ItemLine({ c, extra }: { c: Card; extra?: ReactNode }) {
     <CardMenuArea item={c}>
       <span className="item-line">
         <span className={`item-line-thumb ${c.type === 'episode' ? 'is-wide' : ''}`}>
-          {img && <img src={img} alt="" loading="lazy" />}
+          {img && <img {...artImage(img, SIZES.thumb)} alt="" loading="lazy" />}
         </span>
         <span className="item-line-text">
           <Link to={itemPath(c)}>{c.type === 'episode' ? c.show_title : c.title}</Link>
@@ -276,7 +277,7 @@ function PosterControl({
 /* ---------- collections ---------- */
 
 export function CollectionsPage() {
-  const res = useResource(listCollections, []);
+  const res = useResource(listCollections, [], true, 'collections');
   const navigate = useNavigate();
   const [creating, setCreating] = useState(false);
   return (
@@ -337,7 +338,7 @@ export function CollectionDetailPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const toast = useToast();
-  const res = useResource(() => getCollection(id), [id]);
+  const res = useResource(() => getCollection(id), [id], true, 'collection');
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [arranging, setArranging] = useState(false);
@@ -536,7 +537,7 @@ export function CollectionDetailPage() {
 /* ---------- playlists ---------- */
 
 export function PlaylistsPage() {
-  const res = useResource(listPlaylists, []);
+  const res = useResource(listPlaylists, [], true, 'playlists');
   const navigate = useNavigate();
   const [creating, setCreating] = useState(false);
   return (
@@ -587,7 +588,7 @@ export function PlaylistDetailPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const toast = useToast();
-  const res = useResource(() => getPlaylist(id), [id]);
+  const res = useResource(() => getPlaylist(id), [id], true, 'playlist');
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
 

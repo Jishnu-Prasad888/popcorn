@@ -6,18 +6,36 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/auth"
 	"github.com/Jishnu-Prasad888/popcorn/internal/authz"
+	"github.com/Jishnu-Prasad888/popcorn/internal/diskspace"
 	"github.com/Jishnu-Prasad888/popcorn/internal/jobs"
 	"github.com/Jishnu-Prasad888/popcorn/internal/library"
 	"github.com/Jishnu-Prasad888/popcorn/internal/librarydb"
 	"github.com/Jishnu-Prasad888/popcorn/internal/media"
 	"github.com/Jishnu-Prasad888/popcorn/internal/mediajobs"
+	"github.com/Jishnu-Prasad888/popcorn/internal/sanitize"
 )
+
+// codeInsufficientStorage goes with a 507: the disk is too full for the write.
+const codeInsufficientStorage = "INSUFFICIENT_STORAGE"
+
+// cleanPath canonicalizes a caller-supplied library path. It must run before
+// the path is turned into a permission key: the filesystem treats "a//b/c" as
+// "a/b/c", so a key built from the raw text would miss a deny on "a/b".
+func (s *Server) cleanPath(w http.ResponseWriter, r *http.Request, raw string) (string, bool) {
+	clean, err := sanitize.RelPath(raw)
+	if err != nil {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest,
+			CodeBadRequest, "Invalid file path.")
+		return "", false
+	}
+	return clean, true
+}
 
 // openMediaService opens the per-library DB and returns a media.Service and
 // a cleanup func. Returns an HTTP error response when the library is offline
@@ -290,12 +308,11 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request, u *a
 
 // handleUploadFile — POST /api/v1/libraries/{id}/files/upload
 //
-// The body is multipart: an optional "path" field (the destination relative
-// to the library root, which may name folders that do not exist yet) and a
-// "file" part. When "path" comes first, as the web client sends it, the file
-// streams straight into the library with no intermediate copy, which matters
-// for multi-gigabyte video. A file part sent before its path is spooled to a
-// temp file first so older clients keep working.
+// The body is multipart: a "path" field (the destination relative to the
+// library root, which may name folders that do not exist yet) followed by a
+// "file" part. The order matters: the destination is authorized before any
+// file bytes are accepted, and the file then streams straight into the library
+// with no intermediate copy.
 func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request, u *auth.User) {
 	lib, err := s.libraries.Get(actorCtx(r, u).Context(), r.PathValue("id"))
 	if err != nil {
@@ -329,22 +346,13 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request, u *aut
 	}
 
 	var (
-		destPath  string
-		havePath  bool
-		fileName  string
-		spool     *os.File
-		created   *media.File
-		committed bool
+		destPath string
+		havePath bool
+		created  *media.File
 	)
-	defer func() {
-		if spool != nil {
-			_ = spool.Close()
-			_ = os.Remove(spool.Name())
-		}
-	}()
 
 	// commit authorizes the destination and writes src into the library.
-	commit := func(src io.Reader) bool {
+	commit := func(src io.Reader, fileName string) bool {
 		if destPath == "" {
 			destPath = fileName
 		}
@@ -352,7 +360,11 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request, u *aut
 			writeError(w, s.logger, reqID, http.StatusBadRequest, CodeBadRequest, "Missing upload path.")
 			return false
 		}
-		if !s.requireCap(w, r, u, parentFolderKey(lib.ID, destPath), authz.CapCreate) {
+		dest, ok := s.cleanPath(w, r, destPath)
+		if !ok {
+			return false
+		}
+		if !s.requireCap(w, r, u, parentFolderKey(lib.ID, dest), authz.CapCreate) {
 			return false
 		}
 		svc, cleanup, ok := s.openMediaService(w, r, lib)
@@ -360,7 +372,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request, u *aut
 			return false
 		}
 		defer cleanup()
-		f, err := svc.WriteUpload(r.Context(), destPath, src)
+		f, err := svc.WriteUpload(r.Context(), dest, src)
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
@@ -392,45 +404,25 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request, u *aut
 			}
 			destPath, havePath = string(b), true
 		case "file":
-			if committed || spool != nil {
+			if created != nil {
 				writeError(w, s.logger, reqID, http.StatusBadRequest, CodeBadRequest, "Only one file per upload.")
 				return
 			}
-			fileName = part.FileName()
-			if havePath {
-				if !commit(part) {
-					return
-				}
-				committed = true
-				continue
-			}
-			spool, err = os.CreateTemp("", "popcorn-upload-*")
-			if err != nil {
-				s.logger.Error("spool upload", "error", err)
-				writeError(w, s.logger, reqID, http.StatusInternalServerError, CodeInternal, "Internal server error.")
+			if !havePath {
+				writeError(w, s.logger, reqID, http.StatusBadRequest, CodeBadRequest,
+					"The 'path' field must come before the 'file' field.")
 				return
 			}
-			if _, err := io.Copy(spool, part); err != nil {
-				badForm(err)
+			if !commit(part, part.FileName()) {
 				return
 			}
 		}
 		_ = part.Close()
 	}
 
-	if !committed {
-		if spool == nil {
-			writeError(w, s.logger, reqID, http.StatusBadRequest, CodeBadRequest, "Missing 'file' field in form.")
-			return
-		}
-		if _, err := spool.Seek(0, io.SeekStart); err != nil {
-			s.logger.Error("rewind upload spool", "error", err)
-			writeError(w, s.logger, reqID, http.StatusInternalServerError, CodeInternal, "Internal server error.")
-			return
-		}
-		if !commit(spool) {
-			return
-		}
+	if created == nil {
+		writeError(w, s.logger, reqID, http.StatusBadRequest, CodeBadRequest, "Missing 'file' field in form.")
+		return
 	}
 
 	s.queueCatalogSync(r, lib)
@@ -480,6 +472,9 @@ func (s *Server) handleRenameFile(w http.ResponseWriter, r *http.Request, u *aut
 			CodeBadRequest, "new_name is required.")
 		return
 	}
+	if body.Path, ok = s.cleanPath(w, r, body.Path); !ok {
+		return
+	}
 	if !s.requireCap(w, r, u, authz.FileKey(lib.ID, body.Path), authz.CapEdit) {
 		return
 	}
@@ -512,7 +507,17 @@ func (s *Server) handleMoveFile(w http.ResponseWriter, r *http.Request, u *auth.
 		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
 		return
 	}
+	if body.Path, ok = s.cleanPath(w, r, body.Path); !ok {
+		return
+	}
+	if body.NewPath, ok = s.cleanPath(w, r, body.NewPath); !ok {
+		return
+	}
 	if !s.requireCap(w, r, u, authz.FileKey(lib.ID, body.Path), authz.CapMove) {
+		return
+	}
+	// Moving puts a new file in the destination folder.
+	if !s.requireCap(w, r, u, parentFolderKey(lib.ID, body.NewPath), authz.CapCreate) {
 		return
 	}
 	updated, err := svc.Move(r.Context(), body.Path, body.NewPath)
@@ -542,6 +547,12 @@ func (s *Server) handleCopyFile(w http.ResponseWriter, r *http.Request, u *auth.
 	}
 	if err := readJSON(w, r, &body); err != nil {
 		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
+		return
+	}
+	if body.Path, ok = s.cleanPath(w, r, body.Path); !ok {
+		return
+	}
+	if body.DestPath, ok = s.cleanPath(w, r, body.DestPath); !ok {
 		return
 	}
 	if !s.requireCap(w, r, u, authz.FileKey(lib.ID, body.Path), authz.CapRead) {
@@ -576,6 +587,9 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request, u *aut
 	}
 	if err := readJSON(w, r, &body); err != nil {
 		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
+		return
+	}
+	if body.Path, ok = s.cleanPath(w, r, body.Path); !ok {
 		return
 	}
 	if !s.requireCap(w, r, u, authz.FileKey(lib.ID, body.Path), authz.CapDelete) {
@@ -696,6 +710,11 @@ func (s *Server) handleCreateFolder(w http.ResponseWriter, r *http.Request, u *a
 		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
 		return
 	}
+	path, ok := s.cleanPath(w, r, body.Path)
+	if !ok {
+		return
+	}
+	body.Path = path
 	if !s.requireCap(w, r, u, parentFolderKey(lib.ID, body.Path), authz.CapCreate) {
 		return
 	}
@@ -761,6 +780,10 @@ func (s *Server) writeMediaError(w http.ResponseWriter, r *http.Request, err err
 	case errors.Is(err, media.ErrUploadTooLarge):
 		writeError(w, s.logger, reqID, http.StatusRequestEntityTooLarge,
 			CodePayloadTooLarge, "Upload exceeds the maximum allowed size.")
+	case errors.Is(err, diskspace.ErrNoSpace), errors.Is(err, syscall.ENOSPC):
+		s.logger.Warn("media operation refused: disk full", "error", err)
+		writeError(w, s.logger, reqID, http.StatusInsufficientStorage,
+			codeInsufficientStorage, "Not enough free space on the library's disk.")
 	default:
 		s.logger.Error("media operation", "error", err)
 		writeError(w, s.logger, reqID, http.StatusInternalServerError,

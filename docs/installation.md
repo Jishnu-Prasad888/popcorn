@@ -116,6 +116,8 @@ no config file. The most common ones:
 | `POPCORN_LOG_LEVEL`           | `info`           | `debug`, `info`, `warn`, or `error`            |
 | `POPCORN_COOKIE_SECURE`       | `false`          | Always send the session cookie over HTTPS only |
 | `POPCORN_MAX_UPLOAD_BYTES`    | `2 GiB`          | Upload size cap                                |
+| `POPCORN_TRUSTED_PROXIES`     | loopback         | Proxies whose `X-Forwarded-For` is believed    |
+| `POPCORN_METRICS_TOKEN`       | (none)           | Bearer token allowed to read `/metrics`        |
 | `POPCORN_WEB_DIST`            | (embedded)       | Override the frontend with on-disk assets      |
 
 ## Upgrades
@@ -156,8 +158,10 @@ scrape_configs:
 
 The endpoint exposes operational counters only — request counts, latency
 distribution, in-flight requests, process uptime, and Go runtime gauges — never
-file or library content. It can be firewalled or reverse-proxied to an internal
-network if you prefer not to expose it.
+file or library content. It answers a scraper on the same machine (a direct
+loopback connection with no forwarding header) or a signed-in administrator. To
+scrape from elsewhere set `POPCORN_METRICS_TOKEN` and send it as a bearer token
+(`authorization: { credentials: <token> }` in the scrape config).
 
 ## Troubleshooting
 

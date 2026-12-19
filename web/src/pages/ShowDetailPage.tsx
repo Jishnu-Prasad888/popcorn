@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowDown, ArrowUp, Check, ListOrdered, Play } from 'lucide-react';
 
@@ -17,7 +17,7 @@ import {
 } from '../api/media';
 import type { Card, Season } from '../api/media';
 import { useResource } from '../api/resources';
-import { PosterCard, Row, SignalBar } from '../components/media/Cards';
+import { CardMenuButton, PosterCard, Row, SignalBar } from '../components/media/Cards';
 import { CastRow, Crew, DetailHeader } from '../components/media/Detail';
 import { ItemActions } from '../components/media/ItemActions';
 import { ManageMenu } from '../components/manage/ManageDialogs';
@@ -25,6 +25,7 @@ import { Dialog } from '../components/Dialog';
 import { ErrorState, LoadingState } from '../components/States';
 import { useCardMenu } from '../components/media/CardMenu';
 import { useToast } from '../components/ui/Toast';
+import { artImage, SIZES } from '../lib/artwork';
 
 function seasonLabel(s: Season) {
   if (s.season_number === 0) return 'Specials';
@@ -35,7 +36,7 @@ export default function ShowDetailPage() {
   const { lib = '', id = '' } = useParams();
   const [params, setParams] = useSearchParams();
   const toast = useToast();
-  const res = useResource(() => getShow(lib, id), [lib, id]);
+  const res = useResource(() => getShow(lib, id), [lib, id], true, 'show');
   const [ordering, setOrdering] = useState(false);
 
   const show = res.data?.show;
@@ -48,9 +49,18 @@ export default function ShowDetailPage() {
   const seasonId = params.get('season') ?? defaultSeason;
   const episodes = useResource(
     () => getSeasonEpisodes(lib, seasonId),
-    [lib, seasonId, res.data],
+    [lib, seasonId],
     Boolean(seasonId),
+    'season',
   );
+  // The show was fetched again (watched state, order): so are its episodes,
+  // behind the ones on screen.
+  const seen = useRef(res.data);
+  const reloadEpisodes = episodes.reload;
+  useEffect(() => {
+    if (seen.current && seen.current !== res.data) reloadEpisodes();
+    seen.current = res.data;
+  }, [res.data, reloadEpisodes]);
 
   if (res.loading && !res.data)
     return (
@@ -288,7 +298,11 @@ function EpisodeRow({
         className="episode-still"
         aria-label={`Play ${episodeCode(e)} ${e.title}`}
       >
-        {still ? <img src={still} alt="" loading="lazy" /> : <span className="card-fallback" />}
+        {still ? (
+          <img {...artImage(still, SIZES.landscape)} alt="" loading="lazy" />
+        ) : (
+          <span className="card-fallback" />
+        )}
         <span className="landscape-play" aria-hidden="true">
           <Play size={22} fill="currentColor" />
         </span>
@@ -311,6 +325,7 @@ function EpisodeRow({
         {e.overview && <p className="episode-overview">{e.overview}</p>}
       </div>
       <div className="episode-side">
+        <CardMenuButton title={e.title} onClick={onContextMenu} />
         <button
           type="button"
           className="icon-button"

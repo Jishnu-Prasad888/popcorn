@@ -123,6 +123,28 @@ func (p *ScanProgress) count(ctx context.Context, root string, ignore *ignorer) 
 	return err
 }
 
+// seed takes the expected per-directory totals from the indexed files, for a
+// rescan that skips the counting walk.
+func (p *ScanProgress) seed(files map[string]*IndexedFile) {
+	totals := map[string]*dirCounts{"": {}}
+	for _, f := range files {
+		if f.Status != StatusPresent {
+			continue
+		}
+		d := relDir(f.RelPath)
+		c, ok := totals[d]
+		if !ok {
+			c = &dirCounts{}
+			totals[d] = c
+		}
+		c.total++
+	}
+	p.mu.Lock()
+	p.dirs = totals
+	p.phase = PhaseScanning
+	p.mu.Unlock()
+}
+
 // enter records that the scan moved into directory rel.
 func (p *ScanProgress) enter(rel string) {
 	p.mu.Lock()

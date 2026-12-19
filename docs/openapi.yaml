@@ -136,11 +136,17 @@ paths:
         format: HTTP request counters (method + status), a request latency
         histogram, in-flight gauge, process uptime, and Go runtime gauges.
         Suitable for scraping by Prometheus, Grafana Agent, or curl-based
-        checks. Restricted hosts may firewall this endpoint; it exposes
-        operational counters only, never file or library content.
+        checks. It exposes operational counters only, never file or library
+        content. Allowed for a direct loopback request (no forwarding header),
+        the `POPCORN_METRICS_TOKEN` bearer token, or an administrator session.
       security:
         - {}
+        - cookieAuth: []
       responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '200':
           description: Metrics in Prometheus text format
           content:
@@ -857,9 +863,9 @@ paths:
       summary: Upload a file into the library
       description: >
         Requires an authenticated session with the `create` capability on the
-        destination folder. `multipart/form-data` with a `file` part and an
-        optional `path` part (the destination relative path; the part's filename
-        is used when omitted). Bytes are streamed to a temporary file and renamed
+        destination folder. `multipart/form-data` with a `path` part (the
+        destination relative path; the file part's filename is used when empty)
+        followed by a `file` part. `path` must come first. Bytes are streamed to a temporary file and renamed
         into place atomically; a file already at the destination yields CONFLICT.
         Uploads are capped by server configuration (default 2 GiB).
       parameters:
@@ -870,7 +876,7 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              required: [file]
+              required: [path, file]
               properties:
                 file:
                   type: string
@@ -878,7 +884,7 @@ paths:
                   description: The file bytes. Uploads are streamed, never buffered whole.
                 path:
                   type: string
-                  description: Destination relative path; falls back to the part's filename.
+                  description: Destination relative path; must precede `file`. Empty means the file's name.
       responses:
         '201':
           description: The indexed file
@@ -898,6 +904,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         '413':
           description: Upload exceeds the configured maximum size
+        '507':
+          description: Not enough free space on the library's disk
   /libraries/{libraryID}/files/{fileID}:
     get:
       tags: [Files]
@@ -965,6 +973,81 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+  /libraries/{libraryID}/files/{fileID}/hls.m3u8:
+    get:
+      tags: [Files]
+      summary: HLS playlist of a converted video (starts the stream)
+      parameters:
+        - { name: libraryID, in: path, required: true, schema: { type: string } }
+        - { name: fileID, in: path, required: true, schema: { type: string } }
+        - { name: session, in: query, required: true, schema: { type: string } }
+        - { name: start, in: query, required: false, schema: { type: number } }
+        - { name: audio, in: query, required: false, schema: { type: integer } }
+        - { name: burn, in: query, required: false, schema: { type: integer } }
+        - { name: quality, in: query, required: false, schema: { type: string } }
+        - { name: bitrate, in: query, required: false, schema: { type: integer } }
+        - { name: adelay, in: query, required: false, schema: { type: integer } }
+        - { name: method, in: query, required: false, schema: { type: string } }
+        - { name: vc, in: query, required: false, schema: { type: string } }
+        - { name: ac, in: query, required: false, schema: { type: string } }
+        - { name: ct, in: query, required: false, schema: { type: string } }
+        - { name: pt, in: query, required: false, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/vnd.apple.mpegurl: { schema: { type: string } }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          description: ffmpeg is missing, every conversion slot is in use, or HLS is off
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /libraries/{libraryID}/files/{fileID}/hls/{sessionID}/{name}:
+    get:
+      tags: [Files]
+      summary: HLS init segment (init.mp4) or media segment (sN.m4s)
+      parameters:
+        - { name: libraryID, in: path, required: true, schema: { type: string } }
+        - { name: fileID, in: path, required: true, schema: { type: string } }
+        - { name: sessionID, in: path, required: true, schema: { type: string } }
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            video/mp4: { schema: { type: string, format: binary } }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /libraries/{libraryID}/files/{fileID}/hls-status:
+    get:
+      tags: [Files]
+      summary: The span of the current HLS stream still available
+      parameters:
+        - { name: libraryID, in: path, required: true, schema: { type: string } }
+        - { name: fileID, in: path, required: true, schema: { type: string } }
+        - { name: session, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json: { schema: { type: object, properties: { from: { type: number }, to: { type: number }, done: { type: boolean } } } }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /libraries/{libraryID}/files/{fileID}/download:
     get:
       tags: [Files]

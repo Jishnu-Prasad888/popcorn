@@ -32,7 +32,7 @@ const (
 
 	// SchemaVersion is the current version of the library-level database
 	// schema. Bump this when adding new tables or changing existing ones.
-	SchemaVersion = 20
+	SchemaVersion = 21
 )
 
 // DB wraps a per-library SQLite connection pool. Use OpenDB or AcquireDB to
@@ -188,9 +188,10 @@ func migrationLock(path string) *sync.Mutex {
 func dsn(path string) string {
 	pragmas := []string{
 		"foreign_keys(1)",
-		"busy_timeout(5000)",
+		"busy_timeout(10000)",
 		"synchronous(NORMAL)",
 		"journal_mode(WAL)",
+		"cache_size(-4000)",
 	}
 	u := "file:" + filepath.ToSlash(path) + "?"
 	for i, p := range pragmas {
@@ -199,7 +200,10 @@ func dsn(path string) string {
 		}
 		u += "_pragma=" + p
 	}
-	return u
+	// Transactions take the write lock when they begin. A deferred one that
+	// read first and wrote later failed with SQLITE_BUSY, without waiting,
+	// whenever another connection had written in between.
+	return u + "&_txlock=immediate"
 }
 
 // migrate applies the per-library schema. Each statement is idempotent via
@@ -214,7 +218,98 @@ func migrate(db *sql.DB) error {
 	if err := addMediaMetadataColor(db); err != nil {
 		return err
 	}
-	return migrateCatalog(db)
+	if err := addListingIndexes(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(dropUnused + indexRevision); err != nil {
+		return err
+	}
+	if err := migrateCatalog(db); err != nil {
+		return err
+	}
+	return normalizeTimes(db)
+}
+
+// addListingIndexes adds indexed_files.parent_dir ("a/b/" for "a/b/c.jpg", ""
+// at the root) and the indexes file listings sort and filter by. The column is
+// computed by SQLite, so no writer has to maintain it.
+func addListingIndexes(db *sql.DB) error {
+	has, err := columnExists(db, "indexed_files", "parent_dir")
+	if err != nil {
+		return err
+	}
+	if !has {
+		if _, err := db.Exec(`ALTER TABLE indexed_files ADD COLUMN parent_dir TEXT
+			GENERATED ALWAYS AS (rtrim(rel_path, replace(rel_path, '/', ''))) VIRTUAL`); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`
+		CREATE INDEX IF NOT EXISTS indexed_files_status_parent_idx ON indexed_files (status, parent_dir, rel_path);
+		CREATE INDEX IF NOT EXISTS indexed_files_status_size_idx  ON indexed_files (status, size_bytes, rel_path);
+		CREATE INDEX IF NOT EXISTS indexed_files_status_mod_idx   ON indexed_files (status, mod_time, rel_path);
+		CREATE INDEX IF NOT EXISTS indexed_files_status_added_idx ON indexed_files (status, first_seen_at, mod_time, rel_path);
+		CREATE INDEX IF NOT EXISTS indexed_files_status_type_path_idx ON indexed_files (status, media_type, rel_path);
+		CREATE INDEX IF NOT EXISTS indexed_files_status_type_size_idx ON indexed_files (status, media_type, size_bytes, rel_path);`)
+	return err
+}
+
+// dropUnused removes what older builds created and nothing reads: the fts_files
+// search table, whose triggers made folder moves and deletes quadratic, and
+// indexes that repeat another index or a UNIQUE constraint.
+const dropUnused = `
+DROP TRIGGER IF EXISTS fts_files_insert;
+DROP TRIGGER IF EXISTS fts_files_update;
+DROP TRIGGER IF EXISTS fts_files_delete;
+DROP TABLE IF EXISTS fts_files;
+DROP INDEX IF EXISTS indexed_files_rel_path_idx;
+DROP INDEX IF EXISTS indexed_files_status_idx;
+DROP INDEX IF EXISTS folders_rel_path_idx;
+DROP INDEX IF EXISTS index_jobs_status_idx;
+`
+
+// indexRevision counts changes to indexed_files, whoever makes them, so work
+// that follows the index (and cached counts) can tell whether it moved.
+const indexRevision = `
+CREATE TABLE IF NOT EXISTS index_revision (
+	id  INTEGER PRIMARY KEY CHECK (id = 1),
+	rev INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO index_revision (id, rev) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS index_revision_insert AFTER INSERT ON indexed_files BEGIN
+	UPDATE index_revision SET rev = rev + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS index_revision_update AFTER UPDATE ON indexed_files BEGIN
+	UPDATE index_revision SET rev = rev + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS index_revision_delete AFTER DELETE ON indexed_files BEGIN
+	UPDATE index_revision SET rev = rev + 1;
+END;
+`
+
+// normalizeTimes pads the timestamps that are compared as text to a fixed
+// width. Older builds wrote RFC3339Nano, which drops trailing zeros, so two
+// times within one second could sort the wrong way round. probe_mtime is
+// compared with mod_time for equality, so it is rewritten the same way.
+func normalizeTimes(db *sql.DB) error {
+	for table, columns := range map[string][]string{
+		"indexed_files": {"mod_time", "first_seen_at", "last_seen_at", "indexed_at"},
+		"video_files":   {"probe_mtime"},
+		"movies":        {"added_at", "updated_at"},
+		"shows":         {"added_at", "updated_at"},
+		"episodes":      {"added_at", "updated_at"},
+	} {
+		for _, c := range columns {
+			// "…:05Z" (20) and "…:05.5Z" (22) become "…:05.500000000Z" (30).
+			q := fmt.Sprintf(`UPDATE %[1]s SET %[2]s = substr(%[2]s, 1, 19) || '.' ||
+				substr(substr(%[2]s, 21, max(length(%[2]s) - 21, 0)) || '000000000', 1, 9) || 'Z'
+				WHERE length(%[2]s) BETWEEN 20 AND 29 AND substr(%[2]s, -1) = 'Z'`, table, c)
+			if _, err := db.Exec(q); err != nil {
+				return fmt.Errorf("normalize %s.%s: %w", table, c, err)
+			}
+		}
+	}
+	return nil
 }
 
 // backfill rewrites rows left in an older shape: files indexed before they
@@ -334,7 +429,7 @@ func classifyIndexedFiles(db *sql.DB) error {
 
 // columnExists reports whether a table already has the named column.
 func columnExists(db *sql.DB, table, column string) (bool, error) {
-	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_xinfo(%s)", table))
 	if err != nil {
 		return false, err
 	}
@@ -347,8 +442,9 @@ func columnExists(db *sql.DB, table, column string) (bool, error) {
 			notNull    int
 			dflt       sql.NullString
 			primaryKey int
+			hidden     int
 		)
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &primaryKey); err != nil {
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &primaryKey, &hidden); err != nil {
 			return false, err
 		}
 		if name == column {
@@ -379,8 +475,6 @@ CREATE TABLE IF NOT EXISTS indexed_files (
 	indexed_at    TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS indexed_files_rel_path_idx ON indexed_files (rel_path);
-CREATE INDEX IF NOT EXISTS indexed_files_status_idx   ON indexed_files (status);
 -- Folder views: present files under a path prefix, in name order.
 CREATE INDEX IF NOT EXISTS indexed_files_status_path_idx ON indexed_files (status, rel_path);
 CREATE INDEX IF NOT EXISTS indexed_files_hash_idx     ON indexed_files (content_hash)
@@ -409,7 +503,6 @@ CREATE TABLE IF NOT EXISTS index_jobs (
 	next_run_at  TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS index_jobs_status_idx      ON index_jobs (status);
 CREATE INDEX IF NOT EXISTS index_jobs_next_run_idx    ON index_jobs (next_run_at)
 	WHERE status IN ('queued', 'failed');
 -- The worker's claim order: the next queued job is the first row of this
@@ -430,7 +523,6 @@ CREATE TABLE IF NOT EXISTS folders (
 	updated_at   TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS folders_rel_path_idx ON folders (rel_path);
 CREATE INDEX IF NOT EXISTS folders_parent_idx   ON folders (parent_id);
 
 -- media_metadata stores media-specific attributes derived from indexed files.
@@ -462,29 +554,6 @@ CREATE TABLE IF NOT EXISTS trash (
 	deleted_at      TEXT NOT NULL,
 	deleted_by      TEXT
 );
-
--- fts_files is a FTS5 virtual table for full-text search over file paths and
--- names. The file_id column is UNINDEXED (stored but not tokenized) so
--- searches only match against rel_path. The default unicode61 tokenizer splits
--- on '/' and '.' so searching "beach" matches "holiday/beach.jpg".
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_files USING fts5(
-	file_id UNINDEXED,
-	rel_path
-);
-
--- Keep fts_files in sync with indexed_files.
-CREATE TRIGGER IF NOT EXISTS fts_files_insert AFTER INSERT ON indexed_files BEGIN
-	INSERT INTO fts_files(file_id, rel_path) VALUES (new.id, new.rel_path);
-END;
-
-CREATE TRIGGER IF NOT EXISTS fts_files_update AFTER UPDATE OF rel_path ON indexed_files BEGIN
-	DELETE FROM fts_files WHERE file_id = old.id;
-	INSERT INTO fts_files(file_id, rel_path) VALUES (new.id, new.rel_path);
-END;
-
-CREATE TRIGGER IF NOT EXISTS fts_files_delete AFTER DELETE ON indexed_files BEGIN
-	DELETE FROM fts_files WHERE file_id = old.id;
-END;
 
 -- ignore_rules lists what the scanner leaves out of the index: a path inside
 -- the library (a folder and everything under it, or one file), a file

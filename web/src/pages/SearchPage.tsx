@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { User } from 'lucide-react';
 
@@ -21,7 +22,11 @@ const SUGGESTIONS = [
 export default function SearchPage() {
   const [params] = useSearchParams();
   const q = (params.get('q') ?? '').trim();
-  const res = useResource(() => search(q), [q], q.length > 0);
+  const res = useResource(() => search(q), [q], q.length > 0, 'search');
+  // The last answer stays up while the next letter is looked for.
+  const [last, setLast] = useState(res.data);
+  if (res.data && res.data !== last) setLast(res.data);
+  const data = !q || res.error ? null : (res.data ?? last);
 
   return (
     <div className="search-page">
@@ -41,46 +46,44 @@ export default function SearchPage() {
             </div>
           </>
         )}
-        {q && res.loading && <LoadingState label="Searching…" />}
+        {q && res.loading && !data && <LoadingState label="Searching…" />}
         {q && res.error && <ErrorState message={res.error} onRetry={res.reload} />}
       </div>
-      {res.data && (
+      {data && (
         <>
-          {res.data.movies.length +
-            res.data.shows.length +
-            res.data.episodes.length +
-            res.data.people.length ===
-            0 && (
-            <div className="page">
-              <div className="empty-media">
-                <h2>Nothing matches “{q}”</h2>
-                <p>
-                  Check the spelling, try the original title, or search for an actor or director.
-                </p>
+          {!res.loading &&
+            data.movies.length + data.shows.length + data.episodes.length + data.people.length ===
+              0 && (
+              <div className="page">
+                <div className="empty-media">
+                  <h2>Nothing matches “{q}”</h2>
+                  <p>
+                    Check the spelling, try the original title, or search for an actor or director.
+                  </p>
+                </div>
               </div>
-            </div>
-          )}
-          {res.data.movies.length > 0 && (
-            <Row title={`Movies (${res.data.movies.length})`}>
-              {res.data.movies.map((c) => (
+            )}
+          {data.movies.length > 0 && (
+            <Row title={`Movies (${data.movies.length})`}>
+              {data.movies.map((c) => (
                 <PosterCard key={c.library_id + c.id} c={c} />
               ))}
             </Row>
           )}
-          {res.data.shows.length > 0 && (
-            <Row title={`TV shows (${res.data.shows.length})`}>
-              {res.data.shows.map((c) => (
+          {data.shows.length > 0 && (
+            <Row title={`TV shows (${data.shows.length})`}>
+              {data.shows.map((c) => (
                 <PosterCard key={c.library_id + c.id} c={c} />
               ))}
             </Row>
           )}
-          {res.data.people.length > 0 && (
+          {data.people.length > 0 && (
             <section className="row" aria-label="People">
               <header className="row-head">
                 <h2 className="row-title">People</h2>
               </header>
               <ul className="cast-row" style={{ padding: '0 var(--content-gutter)' }}>
-                {res.data.people.map((p) => (
+                {data.people.map((p) => (
                   <li key={p.library_id + p.id}>
                     <Link to={`/person/${p.library_id}/${p.id}`} className="cast-card">
                       <span className="cast-photo">
@@ -100,9 +103,9 @@ export default function SearchPage() {
               </ul>
             </section>
           )}
-          {res.data.episodes.length > 0 && (
-            <Row title={`Episodes (${res.data.episodes.length})`} landscape>
-              {res.data.episodes.map((c) => (
+          {data.episodes.length > 0 && (
+            <Row title={`Episodes (${data.episodes.length})`} landscape>
+              {data.episodes.map((c) => (
                 <LandscapeCard key={c.library_id + c.id} c={c} />
               ))}
             </Row>

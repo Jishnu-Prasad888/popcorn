@@ -61,6 +61,19 @@ export function clientCaps(): ClientCaps {
   return cached;
 }
 
+/**
+ * Whether to send converted video as HLS: Safari, and every browser on iOS.
+ * Others keep the progressive MP4 stream; no HLS library is shipped. Chromium
+ * can open HLS too, but treats a playlist that is still growing as live and
+ * jumps to its end.
+ */
+export function nativeHLS(): boolean {
+  return (
+    navigator.vendor.startsWith('Apple') &&
+    document.createElement('video').canPlayType('application/vnd.apple.mpegurl') !== ''
+  );
+}
+
 export interface Cue {
   start: number;
   end: number;

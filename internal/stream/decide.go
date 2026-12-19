@@ -23,6 +23,7 @@ type Track struct {
 	Codec     string
 	Profile   string
 	Channels  int
+	Width     int
 	Height    int
 	PixFmt    string
 	IsDefault bool
@@ -32,6 +33,7 @@ type Track struct {
 type Source struct {
 	Container string
 	Bitrate   int64
+	HDR       string // HDR10, HLG or ""
 	Tracks    []Track
 }
 
@@ -217,17 +219,22 @@ func Decide(src Source, req Request, c Client) Decision {
 		d.Reasons = append(d.Reasons, "image subtitles are burned into the picture")
 	}
 
-	needVideoEncode := !videoOK || scale || bitrateCap || burn || req.Force == MethodTranscode ||
-		(v != nil && !mp4Video(v.Codec))
+	needVideoEncode := !videoOK || scale || bitrateCap || burn || req.Force == MethodTranscode
+	direct := !needVideoEncode && req.Force == "" && containerOK(c, src.Container) && audioOK &&
+		req.Audio == src.DefaultAudio() && req.AudioDelay == 0
+	// Only a converted stream is MP4: VP8 in WebM plays directly as it is.
+	if !direct && v != nil && !mp4Video(v.Codec) {
+		if !needVideoEncode {
+			d.Reasons = append(d.Reasons, "video codec cannot be copied into MP4")
+		}
+		needVideoEncode = true
+	}
 	if needVideoEncode {
 		d.Method = MethodTranscode
 		d.VideoCopy = false
 		d.AudioCopy = audioOK && a != nil && mp4Audio(a.Codec) && req.AudioDelay == 0
 		return d
 	}
-
-	direct := req.Force == "" && containerOK(c, src.Container) && audioOK &&
-		req.Audio == src.DefaultAudio() && req.AudioDelay == 0
 	if !containerOK(c, src.Container) {
 		d.Reasons = append(d.Reasons, "container "+src.Container+" is not playable in the browser")
 	}

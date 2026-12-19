@@ -151,11 +151,16 @@ class Client:
         return status, parsed, raw
 
     def upload(self, lib_id, rel_path, local_path, content_type="image/jpeg"):
-        """Multipart form upload: fields file + path."""
+        """Multipart form upload: fields path + file."""
         boundary = "----popcornqa" + random_hex(12)
         with open(local_path, "rb") as f:
             file_bytes = f.read()
+        # The server requires "path" ahead of the file.
         parts = []
+        parts.append(f"--{boundary}\r\n".encode())
+        parts.append(
+            ('Content-Disposition: form-data; name="path"\r\n\r\n' + rel_path + "\r\n").encode()
+        )
         parts.append(f"--{boundary}\r\n".encode())
         parts.append(
             (
@@ -164,11 +169,7 @@ class Client:
             ).encode()
         )
         parts.append(file_bytes)
-        parts.append(f"\r\n--{boundary}\r\n".encode())
-        parts.append(
-            ('Content-Disposition: form-data; name="path"\r\n\r\n' + rel_path + "\r\n").encode()
-        )
-        parts.append(f"--{boundary}--\r\n".encode())
+        parts.append(f"\r\n--{boundary}--\r\n".encode())
         body = b"".join(parts)
         return self.req(
             "POST",

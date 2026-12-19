@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
-import { NavLink, Outlet, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { useState } from 'react';
+import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
   Clapperboard,
   Clock3,
@@ -30,6 +29,10 @@ import { useAuth } from '../../auth/authContext';
 import { UploadDialog } from '../uploads/UploadDialog';
 import { UploadTray } from '../uploads/UploadTray';
 import { usePreferences } from '../../lib/preferences';
+import { useSpatialNavigation } from '../../lib/spatialNav';
+import { useLibraryRefresh } from './useLibraryRefresh';
+import { useScrollMemory } from './useScrollMemory';
+import { SearchBar } from './SearchBar';
 import './AppShell.css';
 
 interface NavItem {
@@ -119,58 +122,6 @@ export function Wordmark() {
   );
 }
 
-function SearchBar() {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const [params] = useSearchParams();
-  const onSearch = location.pathname === '/search';
-  const [value, setValue] = useState(onSearch ? (params.get('q') ?? '') : '');
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  // "/" focuses search from anywhere outside a text field.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement;
-      if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) && !t.isContentEditable) {
-        e.preventDefault();
-        inputRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  // Typing on the search page updates results as you go.
-  useEffect(() => {
-    if (!onSearch) return;
-    const t = window.setTimeout(() => {
-      if ((params.get('q') ?? '') !== value)
-        navigate(`/search?q=${encodeURIComponent(value)}`, { replace: true });
-    }, 250);
-    return () => window.clearTimeout(t);
-  }, [value, onSearch, params, navigate]);
-
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    navigate(`/search?q=${encodeURIComponent(value.trim())}`);
-  };
-
-  return (
-    <form className="shell-search" role="search" onSubmit={submit}>
-      <Search size={17} aria-hidden="true" />
-      <input
-        ref={inputRef}
-        type="search"
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        placeholder="Search titles, people, genres"
-        aria-label="Search titles, people and genres"
-      />
-      <kbd aria-hidden="true">/</kbd>
-    </form>
-  );
-}
-
 export default function AppShell() {
   const { user, logout } = useAuth();
   const isAdmin = user?.role === 'admin';
@@ -181,6 +132,9 @@ export default function AppShell() {
   const location = useLocation();
   usePreferences(); // applies interface preferences once signed in
   const { libraries } = useLibraries();
+  useScrollMemory();
+  useSpatialNavigation();
+  useLibraryRefresh(libraries.map((l) => l.id));
   const [uploadOpen, setUploadOpen] = useState(false);
 
   // The drawer closes whenever the route changes.

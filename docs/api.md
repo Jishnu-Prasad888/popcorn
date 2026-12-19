@@ -162,7 +162,7 @@ authenticated user, `admin` = admin role, `cap` = capability-checked
 | GET    | `/health`                             | Liveness + dependency status     | none |
 | GET    | `/ready`                              | Readiness gate (routable?)       | none |
 | GET    | `/version`                            | Build metadata                   | none |
-| GET    | `/metrics`                            | Prometheus-text metrics          | none |
+| GET    | `/metrics`                            | Prometheus-text metrics          | local, token or admin |
 | GET    | `/auth/status`                        | Bootstrap/auth state             | none |
 | POST   | `/auth/bootstrap`                     | Create initial admin (once)      | none |
 | POST   | `/auth/login`                         | Start a session                  | none |
@@ -415,7 +415,8 @@ popcorn_http_request_duration_seconds_bucket{le="0.25"} 41
 
 Prometheus text exposition format, with no third-party dependencies. Exposes
 request counters (method + status), a latency histogram, in-flight requests,
-process uptime, and Go runtime gauges. See [installation.md](installation.md)
+process uptime, and Go runtime gauges. Access is limited to direct loopback
+requests, the `POPCORN_METRICS_TOKEN` bearer token and administrators. See [installation.md](installation.md)
 for scraping notes.
 
 ### Login lifecycle

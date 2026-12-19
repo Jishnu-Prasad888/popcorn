@@ -256,11 +256,13 @@ alternative to `fileID`; the path is resolved against the index.
 POST /api/v1/libraries/{libraryID}/files/upload
 ```
 
-Multipart form upload. Two fields:
+Multipart form upload. Two fields, **in this order**:
 
+- `path` — destination path relative to the library root (required, and must
+  come before `file` so the destination is authorized before any bytes are
+  accepted). If empty, the filename part is used. Subdirectories are created as
+  needed.
 - `file` — the file part (required).
-- `path` — optional destination path relative to the library root. When
-  omitted the filename part is used. Subdirectories are created as needed.
 
 Success is `201 Created` with `{ "file": { … } }` for the new index entry.
 
@@ -292,6 +294,8 @@ Behavior notes:
   `413 PAYLOAD_TOO_LARGE`. The multipart parser keeps 32 MiB in memory and
   spools the rest to a temporary file, so large uploads do not exhaust RAM.
 - The destination parent folder capability `create` is required.
+- Uploads and copies keep a free-space reserve (512 MiB, or 5% of a small
+  disk) and return `507 INSUFFICIENT_STORAGE` rather than fill it.
 
 Mobile clients on flaky networks should upload in chunks themselves or
 retry the whole request with backoff; the endpoint is not resumable today
@@ -412,6 +416,45 @@ GET    /api/v1/libraries/{libraryID}/favorites                 → { "files": [ 
 Favoriting is idempotent for the client's practical purposes: adding an
 already-favorited file returns `409`; removing a non-favorited file returns
 `404`. Use the list endpoint plus the file ids to rebuild local state.
+
+## Video playback and HLS
+
+All routes are under `/api/v1/libraries/{libraryID}/files/{fileID}` and need
+read access to the file, so file and folder denies apply to every playlist and
+segment request.
+
+| Route | What it returns |
+| ----- | --------------- |
+| `GET /decide` | How the file will play: `direct`, `remux` or `transcode`; `url` to load, and `hls_url` when HLS is possible |
+| `GET /direct` | The original file, with range requests |
+| `GET /stream` | A converted, progressive fragmented MP4 from `?start=` seconds |
+| `GET /hls.m3u8` | The same conversion as HLS (`session` is required) |
+| `GET /hls/{id}/init.mp4`, `GET /hls/{id}/s{N}.m4s` | Init segment and fMP4 media segments named by the playlist |
+| `GET /hls-status?session=` | `{from, to, done}`: the seconds of the current HLS stream still on disk |
+
+The player uses `hls_url` in Safari and on iOS, and `url` in other browsers; it
+falls back to `url` if HLS fails. No HLS JavaScript library is shipped. Chromium
+opens HLS too, but treats a still-growing playlist as live and jumps to its end,
+so it is not sent one. HLS is not offered for VP8, VP9 or MPEG-4 video that
+would be copied.
+
+**Sessions.** The first request for a playlist URL starts ffmpeg; reloading the
+same URL lists what has been made since (an `EVENT` playlist, closed with
+`ENDLIST` when ffmpeg finishes). `start` chooses where the stream begins. A new
+stream with the same `session`, or `POST /api/v1/playback/stop`, ends the old
+one and deletes its files; a URL ended this way answers `404` for 30 s, so a
+late playlist reload cannot bring it back. A stream nothing has been requested
+from for 5 minutes is deleted too. A stream is only served to the person who
+started it. It counts against the remux and transcode limits while ffmpeg is
+running, and appears in the admin's active streams until it ends.
+
+**Disk use.** Segments are kept in `POPCORN_HLS_DIR` (default `<data dir>/hls`)
+and removed when streams end and at startup. Point it at a tmpfs such as
+`/dev/shm/popcorn-hls` to spare an SD card; this then uses RAM. ffmpeg runs at
+most about a minute ahead of what the player has asked for. Above
+`POPCORN_HLS_MAX_MB` (default 2048) segments already watched are deleted and
+ffmpeg waits; the cap can be exceeded by a few segments per stream so that
+playback never stalls.
 
 ## Errors specific to media
 

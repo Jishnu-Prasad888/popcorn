@@ -225,7 +225,7 @@ function BackupDetailDialog({
           label="Destination directory"
           placeholder="/srv/popcorn-restore"
           confirmLabel="Restore"
-          hint="Files are written here. Popcorn's own libraries are not modified — restore to a new directory and point a library at it."
+          hint="Popcorn's own libraries are not modified: choose a new or empty directory outside them and point a library at it."
           busy={busy}
           onCancel={() => setRestoring(false)}
           onConfirm={(destination) => {

@@ -30,12 +30,7 @@ func (s *Store) Related(ctx context.Context, itemType, id string, limit int) ([]
 	}
 	_ = rows.Close()
 
-	var all []Card
-	if itemType == "show" {
-		all, err = s.Shows(ctx, Filter{})
-	} else {
-		all, err = s.Movies(ctx, Filter{})
-	}
+	all, err := s.traits(ctx, itemType)
 	if err != nil {
 		return nil, err
 	}
@@ -90,9 +85,33 @@ func (s *Store) Related(ctx context.Context, itemType, id string, limit int) ([]
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].s > list[j].s })
-	out := []Card{}
+	ids := []string{}
 	for i := 0; i < len(list) && i < limit; i++ {
-		out = append(out, list[i].c)
+		ids = append(ids, list[i].c.ID)
+	}
+	return s.cardsInOrder(ctx, itemType, ids)
+}
+
+// cardsInOrder returns the cards of the movies or shows with these ids, in the
+// order given.
+func (s *Store) cardsInOrder(ctx context.Context, itemType string, ids []string) ([]Card, error) {
+	list := s.Movies
+	if itemType == "show" {
+		list = s.Shows
+	}
+	cards, err := list(ctx, Filter{IDs: ids})
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]Card, len(cards))
+	for _, c := range cards {
+		byID[c.ID] = c
+	}
+	out := []Card{}
+	for _, id := range ids {
+		if c, ok := byID[id]; ok {
+			out = append(out, c)
+		}
 	}
 	return out, nil
 }

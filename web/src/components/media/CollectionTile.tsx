@@ -15,6 +15,7 @@ import {
   playlistPosterUrl,
   posterOf,
 } from '../../api/media';
+import { artImage, SIZES } from '../../lib/artwork';
 import type { Card, Collection, Playlist, SmartCollection } from '../../api/media';
 import { ConfirmDialog } from '../Dialog';
 import { Menu } from '../ui/Menu';
@@ -161,7 +162,12 @@ export function CollectionTile({
             {cards.slice(0, 4).map((c, i) => {
               const src = posterOf(c) ?? backdropOf(c);
               return src ? (
-                <img key={c.library_id + c.id + i} src={src} alt="" loading="lazy" />
+                <img
+                  key={c.library_id + c.id + i}
+                  {...artImage(src, SIZES.poster)}
+                  alt=""
+                  loading="lazy"
+                />
               ) : (
                 <span key={i} />
               );

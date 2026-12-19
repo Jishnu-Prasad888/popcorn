@@ -2,7 +2,16 @@
  * The movie and TV API: catalog browsing, playback, per-person state, lists,
  * collections, playlists and metadata management. Types mirror the Go JSON.
  */
-import { API_BASE, apiDelete, apiGet, apiPatch, apiPost, apiPut, ApiError } from './client';
+import {
+  API_BASE,
+  apiDelete,
+  apiGet,
+  apiPatch,
+  apiPost,
+  apiPut,
+  apiRequest,
+  ApiError,
+} from './client';
 
 export type ItemType = 'movie' | 'show' | 'season' | 'episode';
 export type PlayableType = 'movie' | 'episode';
@@ -530,7 +539,8 @@ export function episodeCode(
 /** 0..1 progress through an item, or 0. */
 export function progressOf(c: Card): number {
   const st = c.state;
-  if (!st || st.played) return 0;
+  // A position is kept only while something is part way, rewatches included.
+  if (!st) return 0;
   const d = st.duration_secs || c.duration_secs || (c.runtime_mins ?? 0) * 60;
   return d > 0 ? Math.min(1, st.position_secs / d) : 0;
 }
@@ -558,9 +568,17 @@ const qs = (params: Record<string, string | number | boolean | undefined | null>
 
 export type ListParams = Record<string, string | number | undefined>;
 
+// Leaving the player saves the position as the next page loads; a page that
+// shows where you are waits for that, or it shows where you were.
+let progressSaved: Promise<void> = Promise.resolve();
+
 export const getHome = () =>
-  apiGet<{ rows: HomeRow[]; collections: Collection[]; counts: { movies: number; shows: number } }>(
-    '/home',
+  progressSaved.then(() =>
+    apiGet<{
+      rows: HomeRow[];
+      collections: Collection[];
+      counts: { movies: number; shows: number };
+    }>('/home'),
   );
 export const listMovies = (p: ListParams = {}) => apiGet<Listing>(`/movies${qs(p)}`);
 export const listShows = (p: ListParams = {}) => apiGet<Listing>(`/shows${qs(p)}`);
@@ -571,18 +589,26 @@ export const search = (q: string) =>
   );
 
 export const getMovie = (lib: string, id: string) =>
-  apiGet<{ movie: Movie; related: Card[]; history: HistoryEntry[]; can_edit: boolean }>(
-    `/libraries/${lib}/movies/${id}`,
+  progressSaved.then(() =>
+    apiGet<{ movie: Movie; related: Card[]; history: HistoryEntry[]; can_edit: boolean }>(
+      `/libraries/${lib}/movies/${id}`,
+    ),
   );
 export const getShow = (lib: string, id: string) =>
-  apiGet<{ show: Show; next_up: Card | null; related: Card[]; can_edit: boolean }>(
-    `/libraries/${lib}/shows/${id}`,
+  progressSaved.then(() =>
+    apiGet<{ show: Show; next_up: Card | null; related: Card[]; can_edit: boolean }>(
+      `/libraries/${lib}/shows/${id}`,
+    ),
   );
 export const getSeasonEpisodes = (lib: string, seasonId: string) =>
-  apiGet<{ season: Season; episodes: Card[] }>(`/libraries/${lib}/seasons/${seasonId}/episodes`);
+  progressSaved.then(() =>
+    apiGet<{ season: Season; episodes: Card[] }>(`/libraries/${lib}/seasons/${seasonId}/episodes`),
+  );
 export const getEpisode = (lib: string, id: string) =>
-  apiGet<{ episode: Episode; previous_id: string; next_id: string; can_edit: boolean }>(
-    `/libraries/${lib}/episodes/${id}`,
+  progressSaved.then(() =>
+    apiGet<{ episode: Episode; previous_id: string; next_id: string; can_edit: boolean }>(
+      `/libraries/${lib}/episodes/${id}`,
+    ),
   );
 export const getPerson = (lib: string, id: string) =>
   apiGet<Person>(`/libraries/${lib}/people/${id}`);
@@ -590,14 +616,24 @@ export const getPerson = (lib: string, id: string) =>
 export const getPlayInfo = (lib: string, type: PlayableType, id: string, fileId?: string) =>
   apiGet<PlayInfo>(`/libraries/${lib}/play/${type}/${id}${qs({ file: fileId })}`);
 export const decide = (lib: string, fileId: string, params: ListParams) =>
-  apiGet<{ decision: Decision; url: string; audio: number; duration_secs: number }>(
-    `/libraries/${lib}/files/${fileId}/decide${qs(params)}`,
-  );
+  apiGet<{
+    decision: Decision;
+    url: string;
+    /** The same conversion as an HLS playlist, when the video can be sent so. */
+    hls_url?: string;
+    audio: number;
+    duration_secs: number;
+  }>(`/libraries/${lib}/files/${fileId}/decide${qs(params)}`);
 /** Where a stream that copies video really starts when asked for `at`:
  * the keyframe it lands on, and the source time that is 0 in the stream. */
 export const keyframeAt = (lib: string, fileId: string, at: number) =>
   apiGet<{ keyframe: number; zero: number }>(
     `/libraries/${lib}/files/${fileId}/keyframe${qs({ at: at.toFixed(3) })}`,
+  );
+/** The span of an HLS stream that can still be fetched, in its own seconds. */
+export const hlsStatus = (lib: string, fileId: string, session: string) =>
+  apiGet<{ from: number; to: number; done: boolean }>(
+    `/libraries/${lib}/files/${fileId}/hls-status${qs({ session })}`,
   );
 export const reportProgress = (body: {
   library_id: string;
@@ -611,7 +647,19 @@ export const reportProgress = (body: {
   ended?: boolean | undefined;
   playlist_id?: string | undefined;
   playlist_entry?: string | undefined;
-}) => apiPost<UserState>('/playback/progress', body);
+}) => {
+  // keepalive: the last report must still arrive when the tab is closing.
+  const sent = apiRequest<UserState>('/playback/progress', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    keepalive: true,
+  });
+  progressSaved = sent.then(
+    () => undefined,
+    () => undefined,
+  );
+  return sent;
+};
 export const stopStream = (session: string) => apiPost<void>('/playback/stop', { session });
 export const setPlayed = (items: Ref[], played: boolean) =>
   apiPost<{ updated: number }>('/playback/played', { items, played });

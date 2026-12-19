@@ -194,6 +194,35 @@
   }
 }
 
+.card-menu-button {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  z-index: 1;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--dracula-bg-deeper) 75%, transparent);
+  color: var(--dracula-fg);
+  opacity: 0;
+}
+
+.poster-card:hover .card-menu-button,
+.landscape-card:hover .card-menu-button,
+.card-menu-button:focus-visible {
+  opacity: 1;
+}
+
+.list-side .card-menu-button,
+.episode-side .card-menu-button {
+  position: static;
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .card-menu-button {
+    opacity: 1;
+  }
+}
+
 .landscape-play {
   position: absolute;
   inset: 0;
@@ -319,6 +348,20 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(var(--card-width), 1fr));
   gap: var(--space-5) var(--space-4);
+}
+
+/* Off-screen cards are skipped. The padding and matching negative margin keep
+   focus rings inside the paint containment that comes with it. */
+.card-grid > .poster-card {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--card-height, calc(var(--card-width) * 1.5 + 54px));
+  margin: -6px;
+  padding: 6px;
+}
+
+.card-list > li {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 100px;
 }
 
 .card-list {

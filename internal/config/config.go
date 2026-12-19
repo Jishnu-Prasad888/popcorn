@@ -8,6 +8,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,6 +25,9 @@ const (
 
 	// DefaultLogLevel is the default log verbosity.
 	DefaultLogLevel = "info"
+
+	// DefaultScanIntervalSeconds is the automatic rescan cadence.
+	DefaultScanIntervalSeconds = 15 * 60
 )
 
 // Config holds the runtime configuration for the Popcorn server process.
@@ -49,6 +53,15 @@ type Config struct {
 	// server. Set to true when Popcorn sits behind a TLS-terminating reverse
 	// proxy.
 	CookieSecure bool
+
+	// TrustedProxies lists the reverse proxies (IPs or CIDR ranges, comma
+	// separated) whose X-Forwarded-For header is believed. Empty means
+	// loopback only; "none" trusts nobody.
+	TrustedProxies string
+
+	// MetricsToken is a bearer token that may scrape /api/v1/metrics. Without
+	// it, metrics are limited to administrators and direct loopback requests.
+	MetricsToken string
 
 	// MaxUploadBytes caps the size of a single upload body in bytes (Phase 16
 	// hardening). Zero falls back to media.DefaultMaxUploadBytes (2 GiB).
@@ -108,6 +121,11 @@ type Config struct {
 	TranscodePreset string
 	// HWDevice is the hardware device for VAAPI/QSV (e.g. /dev/dri/renderD128).
 	HWDevice string
+	// HLSDir holds HLS segments while they are watched (POPCORN_HLS_DIR,
+	// default <data dir>/hls); point it at a tmpfs to spare an SD card.
+	HLSDir string
+	// HLSMaxMB caps the disk those segments use.
+	HLSMaxMB int
 }
 
 // Load builds a Config from the process environment and platform defaults.
@@ -122,8 +140,10 @@ func Load() Config {
 		LogLevel:              envOrDefaultTrim("LOG_LEVEL", DefaultLogLevel),
 		WebDistDir:            envOrDefaultTrim("WEB_DIST", ""),
 		CookieSecure:          envOrDefaultBool("COOKIE_SECURE", false),
+		TrustedProxies:        envOrDefaultTrim("TRUSTED_PROXIES", ""),
+		MetricsToken:          envOrDefaultTrim("METRICS_TOKEN", ""),
 		MaxUploadBytes:        envOrDefaultInt64("MAX_UPLOAD_BYTES", 2<<30),
-		ScanIntervalSeconds:   envOrDefaultInt("SCAN_INTERVAL_SEC", 60),
+		ScanIntervalSeconds:   envOrDefaultInt("SCAN_INTERVAL_SEC", DefaultScanIntervalSeconds),
 		BackupDir:             envOrDefaultTrim("BACKUP_DIR", ""),
 		BackupKeep:            envOrDefaultInt("BACKUP_KEEP", 4),
 		BackupIntervalMinutes: envOrDefaultInt("BACKUP_INTERVAL_MIN", 0),
@@ -138,6 +158,8 @@ func Load() Config {
 		VideoEncoder:          envOrDefault("VIDEO_ENCODER", "libx264"),
 		TranscodePreset:       envOrDefault("TRANSCODE_PRESET", "veryfast"),
 		HWDevice:              envOrDefault("HW_DEVICE", ""),
+		HLSDir:                envOrDefaultTrim("HLS_DIR", filepath.Join(dataDir(), "hls")),
+		HLSMaxMB:              envOrDefaultInt("HLS_MAX_MB", 2048),
 	}
 }
 
@@ -159,7 +181,43 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("invalid LogLevel %q: must be one of debug, info, warn, error", c.LogLevel)
 	}
+	if _, err := parseProxies(c.TrustedProxies); err != nil {
+		return fmt.Errorf("invalid %s_TRUSTED_PROXIES: %w", EnvPrefix, err)
+	}
 	return nil
+}
+
+// TrustedProxyPrefixes parses TrustedProxies. It returns nil for the default
+// (loopback) and an empty slice for "none"; Validate reports bad entries.
+func (c Config) TrustedProxyPrefixes() []netip.Prefix {
+	p, _ := parseProxies(c.TrustedProxies)
+	return p
+}
+
+func parseProxies(raw string) ([]netip.Prefix, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	out := []netip.Prefix{}
+	if strings.EqualFold(raw, "none") {
+		return out, nil
+	}
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(item); err == nil {
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an IP address or CIDR range", item)
+		}
+		out = append(out, prefix.Masked())
+	}
+	return out, nil
 }
 
 // DatabasePath returns the path of the server-level SQLite database file.

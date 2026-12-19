@@ -9,7 +9,7 @@ import '../components/media/detail.css';
 
 export default function PersonPage() {
   const { lib = '', id = '' } = useParams();
-  const res = useResource(() => getPerson(lib, id), [lib, id]);
+  const res = useResource(() => getPerson(lib, id), [lib, id], true, 'person');
   if (res.loading)
     return (
       <div className="page">

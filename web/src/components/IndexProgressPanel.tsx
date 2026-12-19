@@ -14,6 +14,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 
+import { notifyLibraryChanged } from '../api/libraryEvents';
 import { getIndexProgress } from '../api/queries';
 import type { FolderProgress, FolderProgressStatus, IndexProgress } from '../api/types';
 import { Icon } from './ui/Icon';
@@ -235,6 +236,8 @@ export function IndexProgressPanel({ libraryId, name }: { libraryId: string; nam
               want.every((p) => prev.has(p)) ? prev : new Set([...prev, ...want]),
             );
           }
+          // A scan or its processing just finished: open lists are out of date.
+          if (busy(last) && !busy(resp.progress)) notifyLibraryChanged(libraryId);
           last = resp.progress;
           setProgress(resp.progress);
           setFailed(false);

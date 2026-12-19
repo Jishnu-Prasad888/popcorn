@@ -3,9 +3,9 @@ import { useSearchParams } from 'react-router-dom';
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, LayoutGrid, List, X } from 'lucide-react';
 
 import { getFacets, listMovies, listShows } from '../api/media';
-import type { Listing } from '../api/media';
+import type { Card } from '../api/media';
 import { useLibraries } from '../api/libraries';
-import { useResource } from '../api/resources';
+import { usePagedResource, useResource } from '../api/resources';
 import { CardGrid, GridSkeleton } from '../components/media/Cards';
 import { ErrorState } from '../components/States';
 import { updateInterface, usePreferences } from '../lib/preferences';
@@ -96,7 +96,7 @@ export default function BrowsePage({ type }: { type: 'movie' | 'show' }) {
   const view = iface.view === 'list' ? 'list' : 'grid';
   const sort = params.get('sort') ?? 'title';
   const order = params.get('order') ?? '';
-  const facets = useResource(() => getFacets(type), [type]);
+  const facets = useResource(() => getFacets(type), [type], true, 'facets');
 
   const query = useMemo(() => {
     const q: Record<string, string> = { sort };
@@ -108,22 +108,17 @@ export default function BrowsePage({ type }: { type: 'movie' | 'show' }) {
     return q;
   }, [params, sort, order]);
 
-  const [pages, setPages] = useState(1);
   const queryKey = JSON.stringify(query) + type;
-  const [lastKey, setLastKey] = useState(queryKey);
-  if (lastKey !== queryKey) {
-    setLastKey(queryKey);
-    setPages(1);
-  }
-
-  const list = useResource<Listing>(
-    () => (type === 'movie' ? listMovies : listShows)({ ...query, limit: PAGE * pages, offset: 0 }),
-    [queryKey, pages],
+  const list = usePagedResource(
+    (offset, limit) => (type === 'movie' ? listMovies : listShows)({ ...query, limit, offset }),
+    queryKey,
+    PAGE,
+    (c) => c.library_id + c.id,
   );
-  // Keep showing the previous page while the next loads.
-  const [shown, setShown] = useState<Listing | null>(null);
-  if (list.data && list.data !== shown) setShown(list.data);
-  const data = list.data ?? shown;
+  // Keep showing the previous results while a changed filter loads.
+  const [shown, setShown] = useState<{ items: Card[]; total: number } | null>(null);
+  if (list.items && list.items !== shown?.items) setShown({ items: list.items, total: list.total });
+  const data = list.items ? { items: list.items, total: list.total } : shown;
 
   const set = (key: string, value: string) => {
     const next = new URLSearchParams(params);
@@ -134,19 +129,25 @@ export default function BrowsePage({ type }: { type: 'movie' | 'show' }) {
   };
 
   const sentinel = useRef<HTMLDivElement>(null);
-  const hasMore = data ? data.items.length < data.total : false;
+  const hasMore = list.items ? list.items.length < list.total : false;
+  const loadMore = useRef(list.loadMore);
+  useEffect(() => {
+    loadMore.current = list.loadMore;
+  });
+  // Re-observed after every request, so a sentinel still in view asks again.
+  // A failed request waits for the retry button instead of repeating.
   useEffect(() => {
     const el = sentinel.current;
-    if (!el || !hasMore || list.loading) return;
+    if (!el || !hasMore || list.loading || list.error) return;
     const io = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) setPages((p) => p + 1);
+        if (entries.some((e) => e.isIntersecting)) loadMore.current();
       },
       { rootMargin: '800px' },
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [hasMore, list.loading]);
+  }, [hasMore, list.loading, list.error]);
 
   const active = FILTER_KEYS.filter((k) => params.get(k));
   const title = type === 'movie' ? 'Movies' : 'TV shows';
@@ -304,6 +305,11 @@ export default function BrowsePage({ type }: { type: 'movie' | 'show' }) {
       {data && data.items.length > 0 && <CardGrid items={data.items} view={view} />}
       <div ref={sentinel} className="load-more" aria-hidden={!hasMore}>
         {hasMore && list.loading && <span className="muted">Loading more…</span>}
+        {hasMore && list.error && (
+          <button type="button" className="chip-button" onClick={() => list.loadMore()}>
+            Could not load more. Try again
+          </button>
+        )}
       </div>
     </div>
   );

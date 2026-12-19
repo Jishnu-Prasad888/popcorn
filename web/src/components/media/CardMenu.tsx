@@ -1,3 +1,7 @@
+/* eslint-disable react-refresh/only-export-components --
+ * The hook and the menu it mounts are one unit; splitting them would hide the
+ * coupling.
+ */
 /**
  * The right-click menu on a poster or landscape card: play, mark watched,
  * lists, add to a collection or playlist and, for people who can edit,
@@ -6,7 +10,7 @@
  * Editor actions need the item's full record and whether this person may
  * edit it, so that is fetched when the menu opens, not for every card.
  */
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MouseEvent, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 
@@ -124,10 +128,16 @@ function emptyState(): UserState {
   };
 }
 
+type Override = (f: (o: Partial<Card>) => Partial<Card>) => void;
+
 /**
  * Wires a card for its context menu. Returns the card as it should render
  * now (state and artwork follow what was done in the menu), the handler to
- * put on the card, and the menu and dialogs to render beside it.
+ * put on the card (and on its menu button), and the menu and dialogs to render
+ * beside it.
+ *
+ * A grid holds hundreds of cards, so nothing of the menu itself exists until a
+ * card's menu is first opened.
  */
 export function useCardMenu(
   c: Card,
@@ -136,25 +146,74 @@ export function useCardMenu(
     onChanged,
   }: { landscape?: boolean; onChanged?: (() => void) | undefined } = {},
 ) {
+  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
+  const [opened, setOpened] = useState(false);
+  // What the menu changed belongs to the record it was made on: a card given
+  // fresh data, or reused for another item (the home banner), starts clean.
+  const [ovState, setOvState] = useState<{ of: Card; v: Partial<Card> }>({ of: c, v: {} });
+  const override = ovState.of === c ? ovState.v : NO_OVERRIDE;
+  const setOverride = useCallback<Override>(
+    (f) => setOvState((st) => ({ of: c, v: f(st.of === c ? st.v : {}) })),
+    [c],
+  );
+  const card: Card = { ...c, ...override };
+
+  const onContextMenu = (e: MouseEvent<HTMLElement>) => {
+    // Shift + right-click keeps the browser's own menu (copy, open in new tab).
+    if (e.shiftKey && e.type === 'contextmenu') return;
+    e.preventDefault();
+    e.stopPropagation();
+    setOpened(true);
+    // A button press or the keyboard context-menu key (which reports 0,0)
+    // opens the menu at the element instead of at the pointer.
+    if (e.type !== 'contextmenu' || (e.clientX === 0 && e.clientY === 0)) {
+      setAnchor({ element: e.currentTarget });
+    } else {
+      setAnchor({ x: e.clientX, y: e.clientY });
+    }
+  };
+
+  const element: ReactNode = opened ? (
+    <CardMenu
+      c={c}
+      card={card}
+      landscape={landscape}
+      onChanged={onChanged}
+      anchor={anchor}
+      setAnchor={setAnchor}
+      setOverride={setOverride}
+    />
+  ) : null;
+
+  return { card, onContextMenu, element };
+}
+
+/** The menu of one card, with the dialogs and file picker it can open. */
+function CardMenu({
+  c,
+  card,
+  landscape,
+  onChanged,
+  anchor,
+  setAnchor,
+  setOverride,
+}: {
+  c: Card;
+  card: Card;
+  landscape: boolean;
+  onChanged: (() => void) | undefined;
+  anchor: MenuAnchor | null;
+  setAnchor: (a: MenuAnchor | null) => void;
+  setOverride: Override;
+}) {
   const navigate = useNavigate();
   const toast = useToast();
-  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
-  // What the menu changed, and the record it loaded, belong to one item: a
-  // card reused for another item (the rotating home banner) starts clean.
   const key = `${c.library_id}/${c.type}/${c.id}`;
-  const [ovState, setOvState] = useState<{ key: string; v: Partial<Card> }>({ key, v: {} });
-  const override = ovState.key === key ? ovState.v : NO_OVERRIDE;
-  const setOverride = useCallback(
-    (f: (o: Partial<Card>) => Partial<Card>) =>
-      setOvState((st) => ({ key, v: f(st.key === key ? st.v : {}) })),
-    [key],
-  );
   const [loadedState, setLoadedState] = useState<{ key: string; l: Loaded } | null>(null);
   const loaded = loadedState?.key === key ? loadedState.l : null;
   const [panel, setPanel] = useState<Panel>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const card: Card = { ...c, ...override };
   const state = card.state;
   const ref: Ref = { library_id: c.library_id, type: c.type, id: c.id };
   const target = imageTarget(card, landscape);
@@ -181,19 +240,16 @@ export function useCardMenu(
     }
   }, [c, key, setOverride]);
 
-  const onContextMenu = (e: MouseEvent<HTMLElement>) => {
-    // Shift + right-click keeps the browser's own menu (copy, open in new tab).
-    if (e.shiftKey) return;
-    e.preventDefault();
-    e.stopPropagation();
-    // A keyboard context-menu key reports 0,0: open at the card instead.
-    if (e.clientX === 0 && e.clientY === 0) {
-      setAnchor({ element: e.currentTarget });
-    } else {
-      setAnchor({ x: e.clientX, y: e.clientY });
-    }
-    if (!loaded) void reload();
-  };
+  // Editor actions are loaded when the menu opens on an item not yet loaded.
+  const open = anchor !== null;
+  const load = useRef(reload);
+  useEffect(() => {
+    load.current = reload;
+  });
+  const missing = loaded === null;
+  useEffect(() => {
+    if (open && missing) void load.current();
+  }, [open, missing]);
 
   const toggle = async (key: 'played' | 'favorite' | 'watchlist') => {
     const prev = state;
@@ -281,7 +337,7 @@ export function useCardMenu(
   };
 
   const playable = (c.type === 'movie' || c.type === 'episode') && c.available;
-  const position = state && !state.played ? state.position_secs : 0;
+  const position = state?.position_secs ?? 0;
   const hasImage = target
     ? target.type === 'show' && c.type === 'episode'
       ? card.show_art?.[target.kind]
@@ -405,7 +461,7 @@ export function useCardMenu(
     onChanged?.();
   };
 
-  const element: ReactNode = (
+  return (
     <>
       <input
         ref={fileRef}
@@ -455,8 +511,6 @@ export function useCardMenu(
       )}
     </>
   );
-
-  return { card, onContextMenu, element };
 }
 
 /** The right-click menu on a cast or crew member. */

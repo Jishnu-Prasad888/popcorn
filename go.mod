@@ -2,14 +2,18 @@ module github.com/Jishnu-Prasad888/popcorn
 
 go 1.26.4
 
+toolchain go1.26.12
+
 require (
 	github.com/esimov/pigo v1.4.6
+	github.com/fsnotify/fsnotify v1.9.0
 	github.com/hirochachacha/go-smb2 v1.1.0
 	github.com/jlaffaye/ftp v0.2.4
 	github.com/pkg/sftp v1.13.11
 	github.com/rwcarlsen/goexif v0.0.0-20190401172101-9e8deecbddbd
 	golang.org/x/crypto v0.57.0
 	golang.org/x/image v0.46.0
+	golang.org/x/text v0.44.0
 	modernc.org/sqlite v1.59.0
 )
 

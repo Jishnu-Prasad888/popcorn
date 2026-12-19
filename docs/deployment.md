@@ -48,6 +48,11 @@ server {
 }
 ```
 
+Popcorn believes `X-Forwarded-For` (used to rate limit sign-ins per client)
+only from a proxy on the same machine. If the proxy runs elsewhere, including in
+another container, set `POPCORN_TRUSTED_PROXIES` to its address or CIDR range;
+otherwise all its users share one login budget.
+
 Set `client_max_body_size` to at least your largest expected upload (the server
 default upload cap is 2 GiB; tune `POPCORN_MAX_UPLOAD_BYTES` to match).
 

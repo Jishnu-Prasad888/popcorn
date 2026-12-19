@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -28,6 +31,18 @@ type Scanner struct {
 	// progress, when set, is filled in as the scan goes: a counting walk
 	// first, then each file as it is dealt with.
 	progress *ScanProgress
+	// rescan says this is a routine rescan: progress takes its expected
+	// totals from the index instead of walking the tree once to count.
+	rescan bool
+	// watch, when set, is told the ignore rules and every directory walked,
+	// so it can watch them for changes.
+	watch dirWatcher
+}
+
+// dirWatcher is what a scan tells the filesystem watcher.
+type dirWatcher interface {
+	setIgnore(*ignorer)
+	add(dir string)
 }
 
 // NewScanner constructs a Scanner backed by the given per-library StateStore.
@@ -37,13 +52,27 @@ func NewScanner(store *StateStore, logger *slog.Logger) *Scanner {
 
 // Scan performs a full recursive scan of root and reconciles it against the
 // persisted index. The context is checked for cancellation; a cancelled scan
-// returns a partial result with any changes made up to that point.
+// returns a partial result with any changes made up to that point, and marks
+// nothing missing.
+//
+// A file is only marked missing when the scan could tell it is gone: an
+// unreadable root (or one whose .popcorn vanished) fails the scan, anything
+// under a directory that could not be read is left as it was, and a walk that
+// finds no file at all in a library that held several is taken for an empty
+// mount point.
 func (sc *Scanner) Scan(ctx context.Context, libraryID, root string) (*Result, error) {
 	now := time.Now().UTC()
 	result := &Result{
 		LibraryID: libraryID,
 		StartedAt: now,
 	}
+
+	if _, err := os.ReadDir(root); err != nil {
+		return nil, fmt.Errorf("read library root %s: %w", root, err)
+	}
+	marker := filepath.Join(root, popcornDirName)
+	_, markerErr := os.Stat(marker)
+	hadMarker := markerErr == nil
 
 	// Load all currently-indexed files into a map keyed by relative path so
 	// we can detect moves and missing entries in O(1) per file.
@@ -72,8 +101,18 @@ func (sc *Scanner) Scan(ctx context.Context, libraryID, root string) (*Result, e
 		return nil, fmt.Errorf("load ignore rules: %w", err)
 	}
 	ignore := newIgnorer(rules)
+	if sc.watch != nil {
+		sc.watch.setIgnore(ignore)
+	}
 
-	if sc.progress != nil {
+	// unreadable holds the paths the walk could not look at; what the index
+	// has at or under them is left alone.
+	unreadable := map[string]bool{}
+	visited, ignored := 0, 0
+
+	if sc.progress != nil && sc.rescan && len(existingByPath) > 0 {
+		sc.progress.seed(existingByPath)
+	} else if sc.progress != nil {
 		if err := sc.progress.count(ctx, root, ignore); err != nil && isContextErr(err) {
 			return result, nil
 		}
@@ -93,16 +132,6 @@ func (sc *Scanner) Scan(ctx context.Context, libraryID, root string) (*Result, e
 		if err := ctx.Err(); err != nil {
 			return err // propagate cancellation
 		}
-		if walkInErr != nil {
-			sc.logger.Warn("walk error", "path", absPath, "error", walkInErr)
-			result.Errors++
-			return nil // continue walking; don't abort on inaccessible files
-		}
-
-		// Skip the metadata directory entirely.
-		if d.IsDir() && d.Name() == popcornDirName {
-			return filepath.SkipDir
-		}
 		relPath, err := filepath.Rel(root, absPath)
 		if err != nil {
 			sc.logger.Warn("relative path error", "abs", absPath, "error", err)
@@ -112,21 +141,40 @@ func (sc *Scanner) Scan(ctx context.Context, libraryID, root string) (*Result, e
 		// Normalise to forward slashes for portability.
 		relPath = filepath.ToSlash(relPath)
 
-		if d.IsDir() {
+		if walkInErr != nil {
 			if relPath == "." {
-				return nil
+				return walkInErr
 			}
-			if ignore.skip(relPath, true) {
+			sc.logger.Warn("walk error", "path", absPath, "error", walkInErr)
+			result.Errors++
+			unreadable[relPath] = true
+			return nil // continue walking; don't abort on inaccessible files
+		}
+
+		// Skip the metadata directory entirely.
+		if d.IsDir() && d.Name() == popcornDirName {
+			return filepath.SkipDir
+		}
+
+		if d.IsDir() {
+			if relPath != "." && ignore.skip(relPath, true) {
+				ignored++
 				return filepath.SkipDir
 			}
-			if sc.progress != nil {
+			// Watched before it is listed, so nothing added meanwhile is missed.
+			if sc.watch != nil {
+				sc.watch.add(absPath)
+			}
+			if relPath != "." && sc.progress != nil {
 				sc.progress.enter(relPath)
 			}
 			return nil // descend into ordinary directories
 		}
 		if ignore.skip(relPath, false) {
+			ignored++
 			return nil
 		}
+		visited++
 
 		if sc.progress != nil {
 			// Counted however it turns out, so a folder of unreadable files
@@ -138,14 +186,20 @@ func (sc *Scanner) Scan(ctx context.Context, libraryID, root string) (*Result, e
 		if err != nil {
 			sc.logger.Warn("stat error", "path", absPath, "error", err)
 			result.Errors++
+			if !errors.Is(err, fs.ErrNotExist) {
+				unreadable[relPath] = true
+			}
 			return nil
 		}
 
 		change, err := sc.reconcileFile(batch, relPath, absPath, info, now,
-			existingByPath, existingByHash, seenIDs)
+			existingByPath, existingByHash, seenIDs, unreadable)
 		if err != nil {
 			sc.logger.Warn("reconcile error", "path", relPath, "error", err)
 			result.Errors++
+			if !errors.Is(err, fs.ErrNotExist) {
+				unreadable[relPath] = true
+			}
 			return nil
 		}
 		result.TotalFiles++
@@ -175,12 +229,34 @@ func (sc *Scanner) Scan(ctx context.Context, libraryID, root string) (*Result, e
 		return result, fmt.Errorf("walk %s: %w", root, walkErr)
 	}
 
-	// Mark files not seen in this scan as missing.
-	missingCount, err := sc.store.MarkMissing(ctx, seenIDs, now)
-	if err != nil && !isContextErr(err) {
-		return result, fmt.Errorf("mark missing: %w", err)
+	if walkErr == nil {
+		if hadMarker {
+			if _, err := os.Stat(marker); err != nil {
+				return result, fmt.Errorf("library root %s went away during the scan: %w", root, err)
+			}
+		}
+		var gone []*IndexedFile
+		present := 0
+		for _, f := range existingByPath {
+			if f.Status != StatusPresent {
+				continue
+			}
+			present++
+			if _, seen := seenIDs[f.ID]; !seen && !under(unreadable, f.RelPath) {
+				gone = append(gone, f)
+			}
+		}
+		if visited == 0 && ignored == 0 && present > 1 && len(gone) > 0 {
+			sc.logger.Warn("no files found in a library that had some; nothing marked missing (is the drive mounted?)",
+				"library_id", libraryID, "root", root, "indexed", present)
+			result.Errors++
+		} else {
+			if err := sc.store.markMissing(ctx, gone, now); err != nil && !isContextErr(err) {
+				return result, fmt.Errorf("mark missing: %w", err)
+			}
+			result.Missing = len(gone)
+		}
 	}
-	result.Missing = missingCount
 
 	result.FinishedAt = time.Now().UTC()
 	sc.logger.Info("scan complete",
@@ -205,6 +281,7 @@ func (sc *Scanner) reconcileFile(
 	existingByPath map[string]*IndexedFile,
 	existingByHash map[string][]*IndexedFile,
 	seenIDs map[string]struct{},
+	unreadable map[string]bool,
 ) (FileChange, error) {
 	existing, known := existingByPath[relPath]
 
@@ -213,7 +290,9 @@ func (sc *Scanner) reconcileFile(
 		// A file Popcorn wrote itself (an upload, a copy) was indexed without a
 		// hash. Hash it once now: without one, moving it in a file manager
 		// would look like a new file, which "Recently added" would show.
+		changed := existing.Status != StatusPresent
 		if existing.ContentHash == "" {
+			changed = true
 			if sc.buf == nil {
 				sc.buf = make([]byte, hashBufSize)
 			}
@@ -225,9 +304,13 @@ func (sc *Scanner) reconcileFile(
 			existingByHash[hash] = append(existingByHash[hash], existing)
 		}
 		seenIDs[existing.ID] = struct{}{}
-		existing.LastSeenAt = now
-		existing.Status = StatusPresent
-		batch.Upsert(existing)
+		// Only a row that says something new is written: rewriting every
+		// unchanged file on each scan wears the disk for nothing.
+		if changed {
+			existing.LastSeenAt = now
+			existing.Status = StatusPresent
+			batch.Upsert(existing)
+		}
 		return FileChange{Kind: ChangeUnchanged, File: existing}, nil
 	}
 
@@ -263,6 +346,9 @@ func (sc *Scanner) reconcileFile(
 			_, alreadySeen := seenIDs[candidate.ID]
 			if alreadySeen {
 				continue // this file was already accounted for at its own path
+			}
+			if under(unreadable, candidate.RelPath) {
+				continue // it may well still be where it was
 			}
 			if candidate.Status == StatusPresent || candidate.Status == StatusMissing {
 				// This looks like a move: same content, old entry not yet seen.
@@ -301,6 +387,16 @@ func (sc *Scanner) reconcileFile(
 	existingByPath[relPath] = f
 	existingByHash[hash] = append(existingByHash[hash], f)
 	return FileChange{Kind: ChangeNew, File: f}, nil
+}
+
+// under reports whether rel, or a folder it is in, is one of paths.
+func under(paths map[string]bool, rel string) bool {
+	for p := rel; len(paths) > 0 && p != "." && p != "/"; p = path.Dir(p) {
+		if paths[p] {
+			return true
+		}
+	}
+	return false
 }
 
 // loadExisting fetches all present/missing files into a path-keyed map.
