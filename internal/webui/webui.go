@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -139,6 +140,13 @@ func (h *spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a, name, err := h.load(cleaned)
+	if errors.Is(err, errMissingAsset) {
+		// An old page asking for a bundle that no longer exists. Answering
+		// with index.html would be cached for a year under the asset's URL.
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		http.Error(w, "frontend not available", http.StatusInternalServerError)
 		return
@@ -202,12 +210,19 @@ func mimeType(name string) string {
 	return ""
 }
 
+// errMissingAsset reports a request for a build asset that does not exist.
+var errMissingAsset = errors.New("no such asset")
+
 // readOrFallback reads the requested file; if it does not exist it returns
-// index.html so the SPA can handle client-side routes.
+// index.html so the SPA can handle client-side routes. Files under assets/ are
+// never client routes, so a missing one is an error.
 func (h *spaHandler) readOrFallback(cleaned string) ([]byte, string, error) {
 	data, err := fs.ReadFile(h.fsys, cleaned)
 	if err == nil {
 		return data, cleaned, nil
+	}
+	if cleaned == "assets" || strings.HasPrefix(cleaned, "assets/") {
+		return nil, "", errMissingAsset
 	}
 	index, indexErr := fs.ReadFile(h.fsys, "index.html")
 	if indexErr != nil {

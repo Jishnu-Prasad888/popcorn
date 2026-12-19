@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/auth"
+	"github.com/Jishnu-Prasad888/popcorn/internal/authz"
 	"github.com/Jishnu-Prasad888/popcorn/internal/catalog"
 	"github.com/Jishnu-Prasad888/popcorn/internal/library"
 	"github.com/Jishnu-Prasad888/popcorn/internal/probe"
@@ -248,10 +250,21 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request, u *auth.
 		return
 	}
 	var playable []catalog.FileInfo
+	denied := false
 	for _, f := range files {
-		if f.Status == "present" {
-			playable = append(playable, f)
+		if f.Status != "present" {
+			continue
 		}
+		// A file or folder may be denied inside a readable library.
+		if !s.mayRead(r, u, authz.FileKey(lib.ID, f.RelPath)) {
+			denied = true
+			continue
+		}
+		playable = append(playable, f)
+	}
+	if len(playable) == 0 && denied {
+		s.writeForbidden(w, r)
+		return
 	}
 	if len(playable) == 0 {
 		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusConflict, CodeConflict,
@@ -298,17 +311,22 @@ func (s *Server) handlePlayInfo(w http.ResponseWriter, r *http.Request, u *auth.
 	tracks := subtitleTracks(lib.ID, chosen)
 	sub := chooseSubtitle(tracks, prefs, audioLang, rememberedSub)
 	resume := 0.0
-	if state != nil && !state.Played && state.PositionSecs > 30 {
+	if state != nil && state.PositionSecs > resumeAfterSecs {
 		resume = state.PositionSecs
 	}
 	var next, prev *catalog.Card
+	// The neighbouring episodes must not reveal denied files.
+	shown, ok := s.hideDeniedOr500(w, r, u, lib.ID, st)
+	if !ok {
+		return
+	}
 	if nextID != "" {
-		if c, err := st.EpisodeCard(ctx, nextID); err == nil {
+		if c, err := shown.EpisodeCard(ctx, nextID); err == nil {
 			next = c
 		}
 	}
 	if prevID != "" {
-		if c, err := st.EpisodeCard(ctx, prevID); err == nil {
+		if c, err := shown.EpisodeCard(ctx, prevID); err == nil {
 			prev = c
 		}
 	}
@@ -340,8 +358,8 @@ func fileSummary(f *catalog.FileInfo) map[string]any {
 		"size_bytes": f.SizeBytes, "name": f.Name}
 }
 
-// playFile loads a file's stream description, checking it belongs to a
-// movie or episode of the library and is on disk.
+// playFile loads a file's stream description, checking the caller may read
+// it, that it belongs to a movie or episode of the library and is on disk.
 func (s *Server) playFile(w http.ResponseWriter, r *http.Request, u *auth.User) (*library.Library, *catalog.FileInfo, stream.Source, string, bool) {
 	lib, st, release, ok := s.withLibrary(w, r, u)
 	if !ok {
@@ -365,14 +383,17 @@ func (s *Server) playFile(w http.ResponseWriter, r *http.Request, u *auth.User) 
 			f = &files[i]
 		}
 	}
+	if f != nil && !s.requireCap(w, r, u, authz.FileKey(lib.ID, f.RelPath), authz.CapRead) {
+		return nil, nil, stream.Source{}, "", false
+	}
 	if f == nil || f.Status != "present" {
 		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusNotFound, CodeNotFound, "The file is not available.")
 		return nil, nil, stream.Source{}, "", false
 	}
-	src := stream.Source{Container: f.Container, Bitrate: f.Bitrate}
+	src := stream.Source{Container: f.Container, Bitrate: f.Bitrate, HDR: f.HDR}
 	for _, x := range f.Streams {
 		src.Tracks = append(src.Tracks, stream.Track{Kind: x.Kind, TypeIndex: x.TypeIndex, Codec: x.Codec,
-			Profile: x.Profile, Channels: x.Channels, Height: x.Height, IsDefault: x.IsDefault})
+			Profile: x.Profile, Channels: x.Channels, Width: x.Width, Height: x.Height, IsDefault: x.IsDefault})
 	}
 	if v := src.Video(); v != nil {
 		v.PixFmt = f.PixFmt
@@ -452,6 +473,17 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request, u *auth.Us
 		d.Reasons = append(d.Reasons, "ffmpeg is not installed on the server, so the original file is tried directly")
 		d.Method = stream.MethodDirect
 	}
+	if d.Method != stream.MethodDirect && s.transcoder != nil {
+		// Say "busy" now: a <video> element cannot tell why its stream failed.
+		if !s.transcoder.HasCapacity(d.Method, streamSession(r, u)) {
+			writeError(w, s.logger, requestIDOrEmpty(r), http.StatusServiceUnavailable,
+				CodeServiceUnavailable, stream.ErrBusy.Error())
+			return
+		}
+		if d.Method == stream.MethodTranscode && src.HDR != "" && !s.transcoder.ToneMaps() {
+			d.Reasons = append(d.Reasons, "this server does not convert HDR, so colours may look washed out")
+		}
+	}
 	u2 := fmt.Sprintf("/api/v1/libraries/%s/files/%s/direct", lib.ID, f.ID)
 	if d.Method != stream.MethodDirect {
 		v := url.Values{}
@@ -476,8 +508,13 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request, u *auth.Us
 		}
 		u2 = fmt.Sprintf("/api/v1/libraries/%s/files/%s/stream?%s", lib.ID, f.ID, v.Encode())
 	}
-	writeJSON(w, s.logger, http.StatusOK, map[string]any{"decision": d, "url": u2, "audio": req.Audio,
-		"duration_secs": f.DurationSecs})
+	out := map[string]any{"decision": d, "url": u2, "audio": req.Audio, "duration_secs": f.DurationSecs}
+	if s.transcoder != nil && s.transcoder.HLSEnabled() {
+		if _, ok := stream.HLSDecision(src, req, d); ok {
+			out["hls_url"] = strings.Replace(u2, "/stream?", "/hls.m3u8?", 1)
+		}
+	}
+	writeJSON(w, s.logger, http.StatusOK, out)
 }
 
 var directTypes = map[string]string{
@@ -519,6 +556,18 @@ func (s *Server) handleDirect(w http.ResponseWriter, r *http.Request, u *auth.Us
 	http.ServeContent(w, r, "", info.ModTime(), fh)
 }
 
+// streamSession is the transcoder's key for the request's ?session=, or "".
+func streamSession(r *http.Request, u *auth.User) string {
+	session := r.URL.Query().Get("session")
+	if len(session) > 64 {
+		session = session[:64]
+	}
+	if session != "" {
+		session = u.ID + ":" + session
+	}
+	return session
+}
+
 // handleStream — GET /api/v1/libraries/{id}/files/{fileID}/stream
 //
 // A remuxed or transcoded fragmented-MP4 stream from ?start= seconds. Seeking
@@ -534,6 +583,27 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, u *auth.Us
 			"ffmpeg is not installed on the server, so this video cannot be converted for the browser.")
 		return
 	}
+	job, zero := s.streamJob(r, u, f, src, full)
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Popcorn-Method", job.Decision.Method)
+	w.Header().Set("X-Popcorn-Start", strconv.FormatFloat(zero, 'f', 3, 64))
+	// A transcode can run longer than the server's write timeout.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(zeroTime)
+	err := s.transcoder.Run(r.Context(), job, flushWriter{w: w, rc: rc})
+	if errors.Is(err, stream.ErrBusy) {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusServiceUnavailable, CodeServiceUnavailable, err.Error())
+		return
+	}
+	if err != nil {
+		s.logger.Warn("stream ended with error", "file", f.RelPath, "error", err)
+	}
+}
+
+// streamJob turns a request for a converted stream into the ffmpeg job, and the
+// source time that becomes 0 in its output.
+func (s *Server) streamJob(r *http.Request, u *auth.User, f *catalog.FileInfo, src stream.Source, full string) (stream.Job, float64) {
 	req := requestFromQuery(r)
 	if req.Audio < 0 {
 		req.Audio = src.DefaultAudio()
@@ -545,7 +615,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, u *auth.Us
 	}
 	d := stream.Decide(src, req, clientFromQuery(r))
 	if d.Method == stream.MethodDirect {
-		d.Method = stream.MethodRemux
+		// Asked to convert a file that could play as it is. Decide again: not
+		// every video codec can be copied into MP4.
+		req.Force = stream.MethodRemux
+		d = stream.Decide(src, req, clientFromQuery(r))
 	}
 	if req.Force == stream.MethodTranscode && d.VideoCopy {
 		d.Method, d.VideoCopy = stream.MethodTranscode, false
@@ -566,31 +639,118 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, u *auth.Us
 			}
 		}
 	}
-	session := r.URL.Query().Get("session")
-	if len(session) > 64 {
-		session = session[:64]
-	}
-	if session != "" {
-		session = u.ID + ":" + session
-	}
-	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Popcorn-Method", d.Method)
-	w.Header().Set("X-Popcorn-Start", strconv.FormatFloat(zero, 'f', 3, 64))
-	// A transcode can run longer than the server's write timeout.
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(zeroTime)
-	err := s.transcoder.Run(r.Context(), stream.Job{
+	return stream.Job{
 		Path: full, Start: seekTo, Source: src, Request: req, Decision: d,
-		Session: stream.SessionInfo{Session: session, UserID: u.ID, Username: u.Username, Title: f.Name},
-	}, flushWriter{w: w, rc: rc})
-	if errors.Is(err, stream.ErrBusy) {
-		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusServiceUnavailable, CodeServiceUnavailable, err.Error())
+		Session: stream.SessionInfo{Session: streamSession(r, u), UserID: u.ID, Username: u.Username, Title: f.Name},
+	}, zero
+}
+
+// handleHLSPlaylist — GET /api/v1/libraries/{id}/files/{fileID}/hls.m3u8
+//
+// The same conversion as /stream, delivered as HLS. The first request for a
+// URL starts it; reloading the same URL lists the segments made so far.
+func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	lib, f, src, full, ok := s.playFile(w, r, u)
+	if !ok {
 		return
 	}
-	if err != nil {
-		s.logger.Warn("stream ended with error", "file", f.RelPath, "error", err)
+	unavailable := func(msg string) {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusServiceUnavailable, CodeServiceUnavailable, msg)
 	}
+	if s.transcoder == nil || !s.transcoder.HLSEnabled() || !stream.Available() {
+		unavailable("HLS is not available on this server.")
+		return
+	}
+	key := streamSession(r, u)
+	if key == "" {
+		s.badRequest(w, r, "A playback session is required.")
+		return
+	}
+	scope := lib.ID + "/" + f.ID
+	fingerprint := scope + "?" + r.URL.RawQuery
+	session, err := s.transcoder.FindHLS(key, fingerprint)
+	if err == nil && session == nil {
+		job, _ := s.streamJob(r, u, f, src, full)
+		var fits bool
+		job.Decision, fits = stream.HLSDecision(src, job.Request, job.Decision)
+		if !fits {
+			s.badRequest(w, r, "This video cannot be delivered as HLS.")
+			return
+		}
+		session, err = s.transcoder.StartHLS(fingerprint, scope, job)
+	}
+	var list []byte
+	if err == nil {
+		list, err = session.Playlist(r.Context(), "hls/"+session.ID+"/")
+	}
+	switch {
+	case errors.Is(err, stream.ErrNoHLSSession):
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusNotFound, CodeNotFound, err.Error())
+		return
+	case errors.Is(err, stream.ErrBusy):
+		unavailable(err.Error())
+		return
+	case err != nil:
+		if r.Context().Err() == nil {
+			s.logger.Warn("HLS playlist", "file", f.RelPath, "error", err)
+			unavailable("The video could not be converted.")
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(list)
+}
+
+// handleHLSFile — GET /api/v1/libraries/{id}/files/{fileID}/hls/{sid}/{name}
+//
+// init.mp4 or a segment. Read access to the file is checked on every request,
+// and a stream is only served to the person it was made for.
+func (s *Server) handleHLSFile(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	lib, f, _, _, ok := s.playFile(w, r, u)
+	if !ok {
+		return
+	}
+	var session *stream.HLSSession
+	if s.transcoder != nil {
+		session = s.transcoder.HLSByID(r.PathValue("sid"))
+	}
+	notFound := func() {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusNotFound, CodeNotFound, stream.ErrNoHLSSession.Error())
+	}
+	if session == nil || session.UserID != u.ID || session.Scope != lib.ID+"/"+f.ID {
+		notFound()
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	fh, err := session.Open(r.PathValue("name"))
+	if err != nil {
+		notFound()
+		return
+	}
+	defer func() { _ = fh.Close() }()
+	w.Header().Set("Content-Type", "video/mp4")
+	http.ServeContent(w, r, "", time.Time{}, fh)
+}
+
+// handleHLSStatus — GET /api/v1/libraries/{id}/files/{fileID}/hls-status?session=
+//
+// The span of this playback session's HLS stream that can still be fetched.
+func (s *Server) handleHLSStatus(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	lib, f, _, _, ok := s.playFile(w, r, u)
+	if !ok {
+		return
+	}
+	var session *stream.HLSSession
+	if s.transcoder != nil {
+		session = s.transcoder.HLSByKey(streamSession(r, u))
+	}
+	if session == nil || session.Scope != lib.ID+"/"+f.ID {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusNotFound, CodeNotFound, stream.ErrNoHLSSession.Error())
+		return
+	}
+	from, to, done := session.Available()
+	writeJSON(w, s.logger, http.StatusOK, map[string]any{"from": from, "to": to, "done": done})
 }
 
 // handleKeyframe reports where a stream that copies video really starts
@@ -619,6 +779,10 @@ type flushWriter struct {
 	rc *http.ResponseController
 }
 
+// Interrupt fails a write blocked on a viewer who is not reading, so that a
+// stopped stream gives up its transcode slot.
+func (f flushWriter) Interrupt() { _ = f.rc.SetWriteDeadline(time.Now()) }
+
 func (f flushWriter) Write(p []byte) (int, error) {
 	n, err := f.w.Write(p)
 	if err == nil {
@@ -645,7 +809,11 @@ func (s *Server) handleSubtitle(w http.ResponseWriter, r *http.Request, u *auth.
 		s.writeCatalogError(w, r, err)
 		return
 	}
-	var srcPath string
+	if !s.requireCap(w, r, u, authz.FileKey(lib.ID, rel), authz.CapRead) {
+		release()
+		return
+	}
+	var srcPath, language string
 	typeIndex := -1
 	switch {
 	case strings.HasPrefix(track, "e"):
@@ -668,6 +836,7 @@ func (s *Server) handleSubtitle(w http.ResponseWriter, r *http.Request, u *auth.
 			s.writeCatalogError(w, r, catalog.ErrNotFound)
 			return
 		}
+		language = sub.Language
 		if sub.Source == "sidecar" {
 			srcPath = filepath.Join(lib.Root, filepath.FromSlash(sub.Path))
 		} else {
@@ -682,13 +851,14 @@ func (s *Server) handleSubtitle(w http.ResponseWriter, r *http.Request, u *auth.
 		return
 	}
 	release()
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%s", fileID, track, size, mtime)))
+	// "2": entries made before the language chose the encoding may be garbled.
+	sum := sha256.Sum256([]byte(fmt.Sprintf("2|%s|%s|%d|%s|%s", fileID, track, size, mtime, language)))
 	cache := filepath.Join(popcornDirOf(lib), "cache", "subtitles", hex.EncodeToString(sum[:12])+".vtt")
 	var data []byte
 	if typeIndex < 0 && strings.EqualFold(filepath.Ext(srcPath), ".vtt") {
 		data, err = os.ReadFile(srcPath)
 	} else {
-		data, err = stream.SubtitleToVTT(r.Context(), srcPath, typeIndex, cache)
+		data, err = stream.SubtitleToVTT(r.Context(), srcPath, typeIndex, language, cache)
 	}
 	if err != nil {
 		s.logger.Warn("subtitle conversion", "file", rel, "track", track, "error", err)
@@ -740,16 +910,19 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request, u *auth.
 		AudioLanguage: body.AudioLanguage, SubtitleLanguage: body.SubtitleLanguage, Ended: body.Ended}
 	if st, release, err := s.openCatalog(lib); err == nil {
 		if body.Type == "episode" {
-			if e, err := st.Episode(r.Context(), body.ID); err == nil {
-				p.ShowID = e.ShowID
-				if e.CreditsStart != nil {
-					p.CreditsStart = *e.CreditsStart
+			if showID, creditsStart, err := st.EpisodeProgress(r.Context(), body.ID); err == nil {
+				p.ShowID = showID
+				if creditsStart != nil {
+					p.CreditsStart = *creditsStart
 				}
 			}
 		}
 		release()
 	}
-	state, err := s.userdata.ReportProgress(r.Context(), u.ID, p)
+	// The last report is sent as the page closes; the browser going away must
+	// not roll the save back.
+	saveCtx := context.WithoutCancel(r.Context())
+	state, err := s.userdata.ReportProgress(saveCtx, u.ID, p)
 	if err != nil {
 		s.writeCatalogError(w, r, err)
 		return
@@ -759,7 +932,7 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request, u *auth.
 		if state.Played && state.PositionSecs == 0 {
 			pos = 0
 		}
-		_ = s.userdata.SetEntryPosition(r.Context(), u.ID, body.PlaylistID, body.PlaylistEntry, pos)
+		_ = s.userdata.SetEntryPosition(saveCtx, u.ID, body.PlaylistID, body.PlaylistEntry, pos)
 	}
 	writeJSON(w, s.logger, http.StatusOK, state)
 }
@@ -804,6 +977,11 @@ func (s *Server) expandPlayable(r *http.Request, u *auth.User, refs []refBody) (
 		case "episode", "season", "show":
 			st, release, err := s.openCatalog(lib)
 			if err != nil {
+				return nil, nil, err
+			}
+			st, err = s.hideDenied(r.Context(), u, lib.ID, st)
+			if err != nil {
+				release()
 				return nil, nil, err
 			}
 			var eps []catalog.Card

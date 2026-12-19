@@ -114,3 +114,30 @@ func TestDatabasePath(t *testing.T) {
 		t.Errorf("DatabasePath = %q", got)
 	}
 }
+
+func TestTrustedProxies(t *testing.T) {
+	clearEnv(t)
+	if got := Load().TrustedProxyPrefixes(); got != nil {
+		t.Errorf("unset = %v, want nil (loopback)", got)
+	}
+	t.Setenv("POPCORN_TRUSTED_PROXIES", "none")
+	if got := Load().TrustedProxyPrefixes(); got == nil || len(got) != 0 {
+		t.Errorf("none = %v, want empty", got)
+	}
+	t.Setenv("POPCORN_TRUSTED_PROXIES", "10.1.2.3, 172.16.0.0/12")
+	if got := Load().TrustedProxyPrefixes(); len(got) != 2 || got[0].String() != "10.1.2.3/32" {
+		t.Errorf("list = %v", got)
+	}
+	cfg := Load()
+	cfg.TrustedProxies = "proxy.local"
+	if err := cfg.Validate(); err == nil {
+		t.Error("a host name must be rejected")
+	}
+}
+
+func TestScanIntervalDefault(t *testing.T) {
+	clearEnv(t)
+	if got := Load().ScanIntervalSeconds; got != 900 {
+		t.Errorf("ScanIntervalSeconds = %d, want 900", got)
+	}
+}

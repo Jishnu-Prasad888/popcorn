@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"sync/atomic"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/auth"
@@ -22,17 +23,21 @@ import (
 // routes and shared dependencies; individual handlers stay in their own
 // files.
 type Server struct {
-	logger         *slog.Logger
-	db             *sql.DB
-	web            http.Handler
-	auth           *auth.Service
-	authz          *authz.Service
-	libraries      *library.Manager
-	indexer        *indexer.IndexManager
-	backups        *backups.Manager
-	keys           *crypto.Keys
-	secureCookies  bool
-	ratelimit      *rateLimiter
+	logger        *slog.Logger
+	db            *sql.DB
+	web           http.Handler
+	auth          *auth.Service
+	authz         *authz.Service
+	libraries     *library.Manager
+	indexer       *indexer.IndexManager
+	backups       *backups.Manager
+	keys          *crypto.Keys
+	secureCookies bool
+	ratelimit     *rateLimiter
+	// hashSlots limits password hashes running at once (64 MiB each).
+	hashSlots      chan struct{}
+	trustedProxies []netip.Prefix
+	metricsToken   string
 	maxUploadBytes int64
 	metrics        *metrics.Registry
 	thumbs         *thumbGate
@@ -77,6 +82,11 @@ type Dependencies struct {
 	// WebUI serves the embedded (or overridden) frontend at "/". It may be
 	// nil, in which case API routes still work but the web UI is unavailable.
 	WebUI http.Handler
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For is
+	// believed. Nil means loopback only; empty means none.
+	TrustedProxies []netip.Prefix
+	// MetricsToken, when set, lets a bearer of it read /api/v1/metrics.
+	MetricsToken string
 	// MaxUploadBytes caps the total size of single upload bodies; values <= 0
 	// fall back to media.DefaultMaxUploadBytes.
 	MaxUploadBytes int64
@@ -115,6 +125,9 @@ func New(deps Dependencies) *Server {
 		keys:           deps.Keys,
 		secureCookies:  deps.SecureCookies,
 		ratelimit:      newRateLimiter(),
+		hashSlots:      make(chan struct{}, maxConcurrentHashes),
+		trustedProxies: proxiesOrDefault(deps.TrustedProxies),
+		metricsToken:   deps.MetricsToken,
 		maxUploadBytes: deps.MaxUploadBytes,
 		metrics:        deps.Metrics,
 		thumbs:         newThumbGate(thumbWorkers(deps.ThumbnailWorkers)),
@@ -153,7 +166,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/ready", s.handleReady)
 	mux.HandleFunc("GET /api/v1/version", s.handleVersion)
-	mux.HandleFunc("GET /api/v1/metrics", s.handleMetrics)
+	mux.HandleFunc("GET /api/v1/metrics", s.guardMetrics(s.handleMetrics))
 
 	// Public authentication surface.
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)

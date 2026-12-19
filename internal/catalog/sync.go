@@ -59,7 +59,8 @@ func NewID() string {
 	return hex.EncodeToString(b)
 }
 
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+// now is fixed width, so that added_at and updated_at sort in time order.
+func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z07:00") }
 
 // Sync brings the catalog in line with the indexed files of one library. It
 // is idempotent: running it twice changes nothing the second time.
@@ -479,7 +480,11 @@ func (s *syncer) syncSubtitles(subs []fileRow) error {
 		}
 	}
 	// Drop sidecar rows whose file is gone or now belongs to another video.
-	rows, err := s.tx.QueryContext(s.ctx, `SELECT id, file_id, path FROM external_subtitles WHERE source = 'sidecar'`)
+	// Rows of a video that is itself not present (an unplugged drive, the
+	// trash) stay, with whatever language and title a person gave them.
+	rows, err := s.tx.QueryContext(s.ctx, `SELECT s.id, s.file_id, s.path FROM external_subtitles s
+		 JOIN indexed_files f ON f.id = s.file_id AND f.status = 'present'
+		 WHERE s.source = 'sidecar'`)
 	if err != nil {
 		return err
 	}
@@ -671,6 +676,7 @@ func (s *syncer) prune() error {
 		`DELETE FROM shows WHERE id NOT IN (SELECT show_id FROM episodes)`,
 		`DELETE FROM credits WHERE item_type = 'movie' AND item_id NOT IN (SELECT id FROM movies)`,
 		`DELETE FROM credits WHERE item_type = 'show' AND item_id NOT IN (SELECT id FROM shows)`,
+		`DELETE FROM credits WHERE item_type = 'episode' AND item_id NOT IN (SELECT id FROM episodes)`,
 		`DELETE FROM artwork WHERE item_type = 'movie' AND item_id NOT IN (SELECT id FROM movies)`,
 		`DELETE FROM artwork WHERE item_type = 'show' AND item_id NOT IN (SELECT id FROM shows)`,
 		`DELETE FROM artwork WHERE item_type = 'season' AND item_id NOT IN (SELECT id FROM seasons)`,

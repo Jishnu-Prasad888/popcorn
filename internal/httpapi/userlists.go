@@ -28,6 +28,9 @@ func (s *Server) checkRef(r *http.Request, u *auth.User, ref userdata.Ref) error
 	}
 	defer release()
 	ok, err := st.Exists(r.Context(), ref.Type, ref.ID)
+	if ok && err == nil {
+		ok, err = s.itemReadable(r.Context(), u, lib.ID, st, ref.Type, ref.ID)
+	}
 	if err != nil {
 		return err
 	}
@@ -90,6 +93,11 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, u *auth.U
 		return
 	}
 	res := s.newResolver(r, u)
+	refs := make([]userdata.Ref, len(entries))
+	for i, e := range entries {
+		refs[i] = e.Ref
+	}
+	res.fetch(refs)
 	type row struct {
 		userdata.HistoryEntry
 		Item *catalog.Card `json:"item"`
@@ -165,18 +173,19 @@ var smartCollections = []struct{ ID, Name, Description string }{
 	{"watchlist", "Watchlist", "Saved for later."},
 }
 
-func (s *Server) smartItems(r *http.Request, u *auth.User, id string) ([]catalog.Card, bool) {
-	ctx := r.Context()
-	res := s.newResolver(r, u)
-	us := s.loadUserState(ctx, u.ID)
+// smartItems lists a smart collection's items. They may be listing keys, to be
+// completed with res.full once the wanted ones are chosen.
+func (s *Server) smartItems(res *resolver, us *userState, id string) ([]catalog.Card, bool) {
+	ctx, userID := res.r.Context(), res.u.ID
+	every := func() []catalog.Card { return append(res.all("movie"), res.all("show")...) }
+	var refs []userdata.Ref
 	switch id {
 	case "recently_added":
-		all := append(res.allMovies(), res.allShows()...)
-		us.decorate(all)
+		all := every()
 		sortCards(all, "added", "")
 		return limitCards(all, 60), true
 	case "unwatched":
-		all := append(res.allMovies(), res.allShows()...)
+		all := every()
 		us.decorate(all)
 		all = applyWatched(all, "unwatched")
 		sortCards(all, "title", "")
@@ -186,25 +195,17 @@ func (s *Server) smartItems(r *http.Request, u *auth.User, id string) ([]catalog
 		if id == "watchlist" {
 			list = "watchlist"
 		}
-		items, _ := s.userdata.List(ctx, u.ID, list)
-		refs := make([]userdata.Ref, len(items))
-		for i, it := range items {
-			refs[i] = it.Ref
+		items, _ := s.userdata.List(ctx, userID, list)
+		for _, it := range items {
+			refs = append(refs, it.Ref)
 		}
-		cards := res.cards(refs)
-		us.decorate(cards)
-		return cards, true
 	case "most_watched":
-		counts, _ := s.userdata.PlayCounts(ctx, u.ID, 60)
-		refs := make([]userdata.Ref, len(counts))
-		for i, c := range counts {
-			refs[i] = c.Ref
+		counts, _ := s.userdata.PlayCounts(ctx, userID, 60)
+		for _, c := range counts {
+			refs = append(refs, c.Ref)
 		}
-		cards := res.cards(refs)
-		us.decorate(cards)
-		return cards, true
 	case "recently_played":
-		all := append(res.allMovies(), res.allShows()...)
+		all := every()
 		us.decorate(all)
 		var played []catalog.Card
 		for _, c := range all {
@@ -214,8 +215,17 @@ func (s *Server) smartItems(r *http.Request, u *auth.User, id string) ([]catalog
 		}
 		sortCards(played, "played", "")
 		return limitCards(played, 60), true
+	default:
+		return nil, false
 	}
-	return nil, false
+	return res.cards(refs), true
+}
+
+// smartCards completes smart collection items for a response.
+func smartCards(res *resolver, us *userState, items []catalog.Card) []catalog.Card {
+	out := res.full(items)
+	us.decorate(out)
+	return out
 }
 
 // handleListCollections — GET /api/v1/collections
@@ -243,10 +253,11 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request, u
 	}
 	smart := []smartOut{}
 	if r.URL.Query().Get("smart") != "0" {
+		us := s.loadUserState(r.Context(), u.ID)
 		for _, sc := range smartCollections {
-			items, _ := s.smartItems(r, u, sc.ID)
+			items, _ := s.smartItems(res, us, sc.ID)
 			smart = append(smart, smartOut{ID: sc.ID, Name: sc.Name, Description: sc.Description,
-				ItemCount: len(items), Covers: limitCards(items, 4)})
+				ItemCount: len(items), Covers: smartCards(res, us, limitCards(items, 4))})
 		}
 	}
 	writeJSON(w, s.logger, http.StatusOK, map[string]any{"collections": out, "smart": smart})
@@ -282,7 +293,9 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request, u *
 	cid := r.PathValue("cid")
 	for _, sc := range smartCollections {
 		if sc.ID == cid {
-			items, _ := s.smartItems(r, u, cid)
+			res, us := s.newResolver(r, u), s.loadUserState(r.Context(), u.ID)
+			items, _ := s.smartItems(res, us, cid)
+			items = smartCards(res, us, items)
 			writeJSON(w, s.logger, http.StatusOK, map[string]any{
 				"collection": map[string]any{"id": sc.ID, "name": sc.Name, "description": sc.Description,
 					"item_count": len(items), "smart": true},
@@ -412,7 +425,8 @@ func (s *Server) handleReorderCollection(w http.ResponseWriter, r *http.Request,
 func (s *Server) handleCollectionQueue(w http.ResponseWriter, r *http.Request, u *auth.User) {
 	var refs []refBody
 	cid := r.PathValue("cid")
-	if items, ok := s.smartItems(r, u, cid); ok {
+	res := s.newResolver(r, u)
+	if items, ok := s.smartItems(res, s.loadUserState(r.Context(), u.ID), cid); ok {
 		for _, c := range items {
 			refs = append(refs, refBody{LibraryID: c.LibraryID, Type: c.Type, ID: c.ID})
 		}
@@ -426,13 +440,16 @@ func (s *Server) handleCollectionQueue(w http.ResponseWriter, r *http.Request, u
 			refs = append(refs, refBody{LibraryID: m.LibraryID, Type: m.Type, ID: m.ID})
 		}
 	}
-	queue, _, err := s.expandPlayable(r, u, refs)
+	expanded, _, err := s.expandPlayable(r, u, refs)
 	if err != nil {
 		s.writeRefError(w, r, err)
 		return
 	}
-	if queue == nil {
-		queue = []userdata.Ref{}
+	queue := []userdata.Ref{}
+	for _, ref := range expanded {
+		if res.visible(ref) {
+			queue = append(queue, ref)
+		}
 	}
 	writeJSON(w, s.logger, http.StatusOK, map[string]any{"queue": queue})
 }
@@ -580,6 +597,12 @@ func (s *Server) handleGetPlaylist(w http.ResponseWriter, r *http.Request, u *au
 	}
 	res := s.newResolver(r, u)
 	us := s.loadUserState(r.Context(), u.ID)
+	refs := make([]userdata.Ref, len(entries))
+	for i, e := range entries {
+		refs[i] = e.Ref
+	}
+	res.fetch(refs)
+	us.fetch(refs...)
 	type entryOut struct {
 		userdata.PlaylistEntry
 		Item *catalog.Card `json:"item"`

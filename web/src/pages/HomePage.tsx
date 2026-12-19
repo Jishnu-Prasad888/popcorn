@@ -11,7 +11,7 @@ import { usePreferences } from '../lib/preferences';
 
 export default function HomePage() {
   const { user } = useAuth();
-  const home = useResource(getHome, []);
+  const home = useResource(getHome, [], true, 'home');
   const { iface } = usePreferences();
 
   if (home.loading)

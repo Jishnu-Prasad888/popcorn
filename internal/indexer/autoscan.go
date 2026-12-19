@@ -9,11 +9,13 @@ import (
 	"github.com/Jishnu-Prasad888/popcorn/internal/library"
 )
 
-// StartAutoScan rescans every online library on a timer, so files added,
+// StartAutoScan keeps every online library's index current, so files added,
 // moved or removed with a file manager (or any other program) show up without
-// anyone pressing a button. A rescan only stats files, and re-reads one only
+// anyone pressing a button: it watches the folders for changes and, for what
+// watching cannot see (network shares, too many folders for the system's watch
+// limit), rescans on a timer. A rescan only stats files, and re-reads one only
 // when its size or modification time changed, so an unchanged library costs
-// little. It stops when ctx ends. An interval of zero or less disables it.
+// little. It stops when ctx ends. An interval of zero or less disables both.
 //
 // list returns the libraries to look at; main passes a function that first
 // reconciles library status, so a drive that was plugged back in is noticed.
@@ -22,6 +24,9 @@ func (m *IndexManager) StartAutoScan(ctx context.Context, interval time.Duration
 	if interval <= 0 {
 		return
 	}
+	m.watchMu.Lock()
+	m.watching = true
+	m.watchMu.Unlock()
 	pass := func() {
 		libs, err := list(ctx)
 		if err != nil {
@@ -30,6 +35,7 @@ func (m *IndexManager) StartAutoScan(ctx context.Context, interval time.Duration
 		}
 		for _, lib := range libs {
 			if lib.Status == library.StatusOffline {
+				m.stopWatcher(lib.ID)
 				continue
 			}
 			if err := m.scheduleScan(ctx, lib.ID, lib.Root); err != nil {
@@ -54,7 +60,8 @@ func (m *IndexManager) StartAutoScan(ctx context.Context, interval time.Duration
 }
 
 // scheduleScan queues a scan unless one is already waiting or running, so a
-// slow scan of a big library never piles up behind itself.
+// slow scan of a big library never piles up behind itself. A watcher that has
+// no folders yet gets them from the scan, so then only a waiting one counts.
 func (m *IndexManager) scheduleScan(ctx context.Context, libraryID, root string) error {
 	if err := m.StartLibraryWorker(ctx, libraryID, root); err != nil {
 		return err
@@ -67,6 +74,9 @@ func (m *IndexManager) scheduleScan(ctx context.Context, libraryID, root string)
 
 	q := jobs.NewQueue(db, m.logger)
 	busy, err := hasActiveIndexJob(ctx, q)
+	if w := m.watcherFor(libraryID); busy && err == nil && w != nil && w.empty() {
+		busy, err = q.HasQueued(ctx, jobs.KindIndex)
+	}
 	if err != nil || busy {
 		return err
 	}

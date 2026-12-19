@@ -205,38 +205,47 @@ func (s *StateStore) AllPresent(ctx context.Context) ([]*IndexedFile, error) {
 	return scanFiles(rows)
 }
 
+// markMissingQuery leaves alone a record that was moved or trashed since the
+// scan read it.
+const markMissingQuery = `
+	UPDATE indexed_files SET status = 'missing', last_seen_at = ?, indexed_at = ?
+	WHERE id = ? AND rel_path = ? AND status = 'present'`
+
 // MarkMissing marks indexed files that were not observed during a scan as
 // missing. seenIDs is the set of file IDs touched in this scan run.
 func (s *StateStore) MarkMissing(ctx context.Context, seenIDs map[string]struct{}, now time.Time) (int, error) {
-	// Fetch all present files and mark the ones not in seenIDs.
 	files, err := s.AllPresent(ctx)
 	if err != nil {
 		return 0, err
 	}
-	batch := s.NewBatch()
-	var count int
+	var gone []*IndexedFile
 	for _, f := range files {
-		if _, seen := seenIDs[f.ID]; seen {
-			continue
+		// Already missing ones keep their last_seen_at.
+		if _, seen := seenIDs[f.ID]; !seen && f.Status == StatusPresent {
+			gone = append(gone, f)
 		}
-		if f.Status == StatusMissing {
-			continue // already missing; leave last_seen_at intact
-		}
-		f.Status = StatusMissing
-		f.LastSeenAt = now
-		f.IndexedAt = now
-		batch.Upsert(f)
-		count++
+	}
+	if err := s.markMissing(ctx, gone, now); err != nil {
+		return 0, err
+	}
+	return len(gone), nil
+}
+
+func (s *StateStore) markMissing(ctx context.Context, files []*IndexedFile, now time.Time) error {
+	batch := s.NewBatch()
+	for _, f := range files {
+		batch.add(batchOp{query: markMissingQuery,
+			args: []any{rfc3339(now), rfc3339(now), f.ID, f.RelPath}, desc: "mark missing " + f.RelPath})
 		if len(batch.ops) >= batchMaxOps {
 			if errs := batch.Flush(ctx); len(errs) > 0 {
-				return 0, errs[0]
+				return errs[0]
 			}
 		}
 	}
 	if errs := batch.Flush(ctx); len(errs) > 0 {
-		return 0, errs[0]
+		return errs[0]
 	}
-	return count, nil
+	return nil
 }
 
 // UpdatePath updates the relative path of an existing record. Used when a
@@ -327,7 +336,11 @@ func scanFiles(rows *sql.Rows) ([]*IndexedFile, error) {
 	return out, rows.Err()
 }
 
-func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+// timeFormat is RFC 3339 with a fixed number of decimals, so that the stored
+// strings sort in time order.
+const timeFormat = "2006-01-02T15:04:05.000000000Z07:00"
+
+func rfc3339(t time.Time) string { return t.UTC().Format(timeFormat) }
 
 func parseTime(s string, out *time.Time) error {
 	t, err := time.Parse(time.RFC3339Nano, s)

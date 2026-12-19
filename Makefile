@@ -34,7 +34,7 @@ reset-data: ## Delete the local dev data directory (DB, sessions, everything) fo
 	rm -rf $(CURDIR)/popcorn-data
 	@echo "Removed $(CURDIR)/popcorn-data"
 
-build: reset-data web-build ## Build the production binary with the embedded frontend, wiping local dev data first
+build: web-build ## Build the production binary with the embedded frontend
 	@mkdir -p bin
 	$(embed-web)
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/popcorn
@@ -66,7 +66,7 @@ release-cross: ## Build release binaries without rebuilding the frontend (uses w
 	shasum -a 256 $(RELEASE_DIR)/popcorn-* > $(RELEASE_DIR)/SHA256SUMS
 	@echo "Cross-compiled binaries written to $(RELEASE_DIR)/ (see SHA256SUMS)"
 
-dev: reset-data web-build ## Rebuild the frontend, wipe local dev data, and run the backend
+dev: web-build ## Rebuild the frontend and run the backend
 	@mkdir -p $(CURDIR)/web/dist
 	POPCORN_DATA_DIR=$(CURDIR)/popcorn-data \
 	POPCORN_HTTP_ADDR=127.0.0.1:8045 \

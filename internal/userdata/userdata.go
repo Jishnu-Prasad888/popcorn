@@ -67,6 +67,10 @@ type State struct {
 // as finished when no credits marker says otherwise.
 const WatchedThreshold = 0.92
 
+// ResumeAfterSecs is the position from which an item counts as started.
+// Opening something and leaving at once changes nothing.
+const ResumeAfterSecs = 30
+
 // Progress is a playback progress report from the player.
 type Progress struct {
 	Ref
@@ -119,7 +123,24 @@ func (s *Store) ReportProgress(ctx context.Context, userID string, p Progress) (
 	default:
 		return nil, err
 	}
-	_ = exists
+	if !finished && p.PositionSecs <= ResumeAfterSecs {
+		// A glance: keep the place and the order of watching, and remember
+		// only the choice of tracks.
+		if !exists {
+			return &State{Ref: p.Ref, ShowID: p.ShowID}, nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE playback_state SET
+				audio_language = COALESCE(?, audio_language), subtitle_language = COALESCE(?, subtitle_language)
+			WHERE user_id = ? AND library_id = ? AND item_type = ? AND item_id = ?`,
+			nullStrKeep(p.AudioLanguage), nullStrKeep(p.SubtitleLanguage),
+			userID, p.LibraryID, p.Type, p.ID); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return s.State(ctx, userID, p.Ref)
+	}
 	pos := p.PositionSecs
 	playedInc := 0
 	played := 0
@@ -139,7 +160,7 @@ func (s *Store) ReportProgress(ctx context.Context, userID string, p Progress) (
 			last_played_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(user_id, library_id, item_type, item_id) DO UPDATE SET
-			show_id = excluded.show_id, file_id = excluded.file_id, position_secs = excluded.position_secs,
+			show_id = COALESCE(excluded.show_id, playback_state.show_id), file_id = excluded.file_id, position_secs = excluded.position_secs,
 			duration_secs = CASE WHEN excluded.duration_secs > 0 THEN excluded.duration_secs ELSE playback_state.duration_secs END,
 			played = excluded.played, play_count = playback_state.play_count + ?,
 			audio_language = COALESCE(excluded.audio_language, playback_state.audio_language),
@@ -238,11 +259,11 @@ func (s *Store) SetPlayed(ctx context.Context, userID string, refs []Ref, showID
 		if played {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO playback_state (user_id, library_id, item_type, item_id, show_id,
 					position_secs, played, play_count, last_played_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, 0, 1, 1, ?, ?)
+				VALUES (?, ?, ?, ?, ?, 0, 1, 1, NULL, ?)
 				ON CONFLICT(user_id, library_id, item_type, item_id) DO UPDATE SET played = 1, position_secs = 0,
 					play_count = CASE WHEN playback_state.played = 1 THEN playback_state.play_count ELSE playback_state.play_count + 1 END,
 					show_id = COALESCE(excluded.show_id, playback_state.show_id), updated_at = excluded.updated_at`,
-				userID, r.LibraryID, r.Type, r.ID, nullStr(show), t, t); err != nil {
+				userID, r.LibraryID, r.Type, r.ID, nullStr(show), t); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO watch_history (user_id, library_id, item_type, item_id, show_id,
@@ -268,11 +289,11 @@ func (s *Store) ClearProgress(ctx context.Context, userID string, r Ref) error {
 	return err
 }
 
-// InProgress lists a person's partly watched items, most recent first.
+// InProgress lists a person's partly watched movies, rewatches included, most recent first.
 func (s *Store) InProgress(ctx context.Context, userID string, limit int) ([]State, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT library_id, item_type, item_id, COALESCE(show_id, ''),
 			position_secs, duration_secs, COALESCE(last_played_at, '')
-		FROM playback_state WHERE user_id = ? AND position_secs > 30 AND played = 0
+		FROM playback_state WHERE user_id = ? AND item_type = 'movie' AND position_secs > 30
 		ORDER BY last_played_at DESC LIMIT ?`, userID, limit)
 	if err != nil {
 		return nil, err
@@ -293,8 +314,10 @@ func (s *Store) InProgress(ctx context.Context, userID string, limit int) ([]Sta
 // RecentShows lists the shows a person watched recently (any episode
 // activity), most recent first, as (library id, show id) pairs.
 func (s *Store) RecentShows(ctx context.Context, userID string, limit int) ([]Ref, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT library_id, show_id, MAX(last_played_at) AS last
+	rows, err := s.db.QueryContext(ctx, `SELECT library_id, show_id,
+			COALESCE(MAX(last_played_at), MAX(updated_at)) AS last
 		FROM playback_state WHERE user_id = ? AND item_type = 'episode' AND show_id IS NOT NULL
+			AND (played = 1 OR position_secs > 0)
 		GROUP BY library_id, show_id ORDER BY last DESC LIMIT ?`, userID, limit)
 	if err != nil {
 		return nil, err

@@ -133,7 +133,13 @@ type payloadSink struct {
 // so byte-identical unchanged files are hard-linkable across backups; encrypted
 // requires a 32-byte key.
 func newPayloadSink(compress, encrypted bool, key []byte) (*payloadSink, error) {
-	tmp, err := os.CreateTemp("", "popcorn-payload-*")
+	return newPayloadSinkIn("", compress, encrypted, key)
+}
+
+// newPayloadSinkIn stages the payload in dir ("" is the system temp directory).
+// Media is as large as a whole film, and /tmp is often held in RAM.
+func newPayloadSinkIn(dir string, compress, encrypted bool, key []byte) (*payloadSink, error) {
+	tmp, err := os.CreateTemp(dir, ".popcorn-payload-*")
 	if err != nil {
 		return nil, fmt.Errorf("create payload temp file: %w", err)
 	}

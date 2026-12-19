@@ -174,7 +174,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	release, ok := s.acquireHashSlot(r)
+	if !ok {
+		return
+	}
 	user, token, err := s.auth.Bootstrap(r.Context(), body.Username, body.Password, metaFrom(r))
+	release()
 	if err != nil {
 		s.writeAuthError(w, r, err)
 		return
@@ -192,12 +197,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r)
+	// No account name is this long; refuse before it reaches the limiter's
+	// keys, the audit log or the password hash.
+	tooLong := len(body.Username) > maxLoginUsernameBytes
+	if tooLong {
+		body.Username = ""
+	}
+	ip := s.clientIP(r)
 	if !s.limitPublicAuth(w, r, body.Username) {
 		return
 	}
+	if tooLong {
+		s.writeAuthError(w, r, auth.ErrUnauthorized)
+		return
+	}
 
+	release, ok := s.acquireHashSlot(r)
+	if !ok {
+		return
+	}
 	user, token, err := s.auth.Login(r.Context(), body.Username, body.Password, metaFrom(r))
+	release()
 	if err != nil {
 		if _, atLimit := s.ratelimit.recordFailure(ip, body.Username); atLimit {
 			s.logger.Warn("auth rate limit exceeded", "username", body.Username)

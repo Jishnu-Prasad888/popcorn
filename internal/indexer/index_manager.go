@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/jobs"
 	"github.com/Jishnu-Prasad888/popcorn/internal/library"
@@ -58,6 +59,19 @@ type IndexManager struct {
 	workerMu sync.Mutex
 	workers  map[string]*workerHandle
 
+	// watchMu guards the filesystem watchers, one per library; watching is
+	// set once automatic scanning is on.
+	watchMu  sync.Mutex
+	watching bool
+	watchers map[string]*watcher
+
+	// syncMu guards synced: the index revision the follow-up work last saw.
+	syncMu sync.Mutex
+	synced map[string]syncState
+
+	// running counts worker goroutines, for Close.
+	running sync.WaitGroup
+
 	// progressMu guards progress, the running scan of each library.
 	progressMu sync.Mutex
 	progress   map[string]*ScanProgress
@@ -71,6 +85,16 @@ func (m *IndexManager) SetBaseContext(ctx context.Context) {
 	m.baseCtx = ctx
 }
 
+// syncState is what was true when a library's follow-up work last ran.
+type syncState struct {
+	revision int64
+	at       time.Time
+}
+
+// followUpEvery is how long follow-up work waits for the index to change
+// before running anyway, which is what retries work that failed.
+const followUpEvery = 6 * time.Hour
+
 // workerHandle tracks one running per-library job worker.
 type workerHandle struct {
 	cancel context.CancelFunc
@@ -82,6 +106,8 @@ func NewIndexManager(logger *slog.Logger) *IndexManager {
 	return &IndexManager{
 		logger:   logger,
 		workers:  make(map[string]*workerHandle),
+		watchers: make(map[string]*watcher),
+		synced:   make(map[string]syncState),
 		progress: make(map[string]*ScanProgress),
 	}
 }
@@ -162,6 +188,7 @@ func (m *IndexManager) SetMediaWorkers(n int) {
 // already has a worker is left untouched. The worker stops when ctx is
 // cancelled or StopLibraryWorker is called.
 func (m *IndexManager) StartLibraryWorker(ctx context.Context, libraryID, root string) error {
+	m.ensureWatcher(libraryID, root)
 	m.workerMu.Lock()
 	defer m.workerMu.Unlock()
 	if _, ok := m.workers[libraryID]; ok {
@@ -179,20 +206,30 @@ func (m *IndexManager) StartLibraryWorker(ctx context.Context, libraryID, root s
 	}
 	wctx, cancel := context.WithCancel(parent)
 	q := jobs.NewQueue(ldb.DB(), m.logger)
+	// A job still marked running here was cut off by a crash or power cut.
+	// This is the only safe moment to requeue it: nothing is running yet.
+	if _, err := q.ResetStuck(ctx); err != nil {
+		m.logger.Warn("reset stuck jobs", "library_id", libraryID, "error", err)
+	}
 	w := jobs.NewWorker(q, m.logger)
 	w.SetConcurrency(m.mediaWorkers)
 	w.Register(jobs.KindIndex, m.RunScanJob)
-	// Jobs of kinds from older builds (photo processing) finish as no-ops.
-	for _, k := range []string{jobs.KindProcessMedia, jobs.KindRenditions} {
-		w.Register(k, func(context.Context, *jobs.Job) error { return nil })
-	}
+	// Photo details (EXIF, dimensions) are read one job at a time.
+	w.SetExclusive(jobs.KindProcessMedia)
+	w.Register(jobs.KindProcessMedia, func(ctx context.Context, _ *jobs.Job) error {
+		return m.runPhotoInfo(ctx, q, ldb.DB(), root)
+	})
+	// Jobs of a kind from older builds finish as no-ops.
+	w.Register(jobs.KindRenditions, func(context.Context, *jobs.Job) error { return nil })
 	if p := m.pipeline; p != nil {
 		p.Register(w, q, ldb.DB(), libraryID, root)
 	}
 	handle := &workerHandle{cancel: cancel, token: &struct{}{}}
 	m.workers[libraryID] = handle
+	m.running.Add(1)
 	go func() {
 		defer func() {
+			defer m.running.Done()
 			_ = ldb.Close()
 			m.workerMu.Lock()
 			if m.workers[libraryID] == handle {
@@ -209,12 +246,41 @@ func (m *IndexManager) StartLibraryWorker(ctx context.Context, libraryID, root s
 // StopLibraryWorker cancels the background worker for a library, if one is
 // running. Queued jobs remain persisted in the library database.
 func (m *IndexManager) StopLibraryWorker(libraryID string) {
+	m.stopWatcher(libraryID)
 	m.workerMu.Lock()
 	if handle, ok := m.workers[libraryID]; ok {
 		delete(m.workers, libraryID)
 		handle.cancel()
 	}
 	m.workerMu.Unlock()
+}
+
+// Close stops every watcher and worker and waits for them, up to ctx's
+// deadline. Call it at shutdown.
+func (m *IndexManager) Close(ctx context.Context) {
+	m.watchMu.Lock()
+	m.watching = false
+	for id, w := range m.watchers {
+		w.close()
+		delete(m.watchers, id)
+	}
+	m.watchMu.Unlock()
+	m.workerMu.Lock()
+	for id, handle := range m.workers {
+		handle.cancel()
+		delete(m.workers, id)
+	}
+	m.workerMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		m.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		m.logger.Warn("background work still running at shutdown")
+	}
 }
 
 // StartWorkers starts a background job worker for every registered library so
@@ -243,8 +309,7 @@ func acquireLibraryDB(root string) (*sql.DB, func(), error) {
 	return librarydb.Acquire(filepath.Join(root, ".popcorn"))
 }
 
-// TriggerScan opens the library DB, resets any stuck jobs, and enqueues a new
-// index scan job. Returns the job ID. The library's background worker is
+// TriggerScan opens the library DB and enqueues a new index scan job. Returns the job ID. The library's background worker is
 // (re)started first so the job is actually executed: this covers libraries
 // registered after startup and volumes that were offline when the server
 // booted. It is safe to call even if a scan is already queued (a second scan
@@ -262,12 +327,12 @@ func (m *IndexManager) TriggerScan(ctx context.Context, libraryID, root string) 
 	defer release()
 
 	q := jobs.NewQueue(db, m.logger)
-	if _, err := q.ResetStuck(ctx); err != nil {
-		m.logger.Warn("reset stuck jobs", "library_id", libraryID, "error", err)
-	}
 	jobID, err := q.Enqueue(ctx, jobs.KindIndex, map[string]any{
 		"library_id": libraryID,
 		"root":       root,
+		// Asked for by a person: count first, and run the follow-up work
+		// whether or not anything changed.
+		"full": true,
 	})
 	if err != nil {
 		return "", fmt.Errorf("enqueue scan job for %s: %w", libraryID, err)
@@ -313,8 +378,9 @@ func (m *IndexManager) Status(ctx context.Context, libraryID, root string) (*Ind
 }
 
 // RunScanJob is the jobs.Handler for KindIndex. It reads the root from the job
-// payload, opens the library DB, runs a full scanner pass, then enqueues
-// process_media jobs for all new and modified files.
+// payload, opens the library DB and runs a scanner pass. When the index moved
+// since the last time (or a person asked for the scan) it then starts the
+// follow-up work.
 func (m *IndexManager) RunScanJob(ctx context.Context, job *jobs.Job) error {
 	libraryID, _ := job.Payload["library_id"].(string)
 	root, _ := job.Payload["root"].(string)
@@ -332,11 +398,19 @@ func (m *IndexManager) RunScanJob(ctx context.Context, job *jobs.Job) error {
 	store := NewStateStore(ldb.DB())
 	scanner := NewScanner(store, m.logger)
 	scanner.progress = newScanProgress()
+	full, _ := job.Payload["full"].(bool)
+	scanner.rescan = !full
+	if w := m.watcherFor(libraryID); w != nil {
+		scanner.watch = w
+	}
 	m.setScanProgress(libraryID, scanner.progress)
 	result, err := scanner.Scan(ctx, libraryID, root)
 	m.setScanProgress(libraryID, nil)
 	if err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err // stopped part way: the job runs again
 	}
 	m.logger.Info("scan job finished",
 		"library_id", libraryID,
@@ -358,11 +432,54 @@ func (m *IndexManager) RunScanJob(ctx context.Context, job *jobs.Job) error {
 			}
 		}
 	}
+	var revision int64
+	if err := ldb.DB().QueryRowContext(ctx, `SELECT rev FROM index_revision`).Scan(&revision); err != nil {
+		return fmt.Errorf("read index revision: %w", err)
+	}
+	m.syncMu.Lock()
+	last, seen := m.synced[libraryID]
+	due := full || !seen || last.revision != revision || time.Since(last.at) >= followUpEvery
+	if due {
+		m.synced[libraryID] = syncState{revision: revision, at: time.Now()}
+	}
+	m.syncMu.Unlock()
+	if !due {
+		return nil
+	}
+	m.queuePhotoInfo(ctx, q, ldb.DB())
 	if m.pipeline != nil {
 		m.pipeline.AfterScan(ctx, q)
 	}
 	if m.AfterScan != nil {
 		m.AfterScan(libraryID, root)
+	}
+	return nil
+}
+
+// queuePhotoInfo queues reading the details of new and changed photos, behind
+// all other work.
+func (m *IndexManager) queuePhotoInfo(ctx context.Context, q *jobs.Queue, db *sql.DB) {
+	pending, err := metadata.PendingPhotoInfo(ctx, db)
+	if err == nil && pending {
+		pending, err = q.HasQueued(ctx, jobs.KindProcessMedia)
+		pending = !pending
+	}
+	if err == nil && pending {
+		_, err = q.EnqueuePriority(ctx, jobs.KindProcessMedia, nil, jobs.PriorityLow)
+	}
+	if err != nil {
+		m.logger.Warn("queue photo details", "error", err)
+	}
+}
+
+// runPhotoInfo reads one batch of photo details and queues the next.
+func (m *IndexManager) runPhotoInfo(ctx context.Context, q *jobs.Queue, db *sql.DB, root string) error {
+	more, err := metadata.ExtractPhotoInfo(ctx, db, root)
+	if err != nil {
+		return err
+	}
+	if more {
+		m.queuePhotoInfo(ctx, q, db)
 	}
 	return nil
 }

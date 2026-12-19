@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/db"
 )
@@ -114,5 +115,23 @@ func TestRecordTruncatesLongStrings(t *testing.T) {
 	}
 	if len(agent) > 256 {
 		t.Errorf("user agent length = %d, want <= 256", len(agent))
+	}
+}
+
+func TestPrune(t *testing.T) {
+	svc, pool := newTestService(t)
+	ctx := context.Background()
+	svc.Record(ctx, Event{Action: ActionLogout})
+	count := func() (n int) {
+		if err := pool.QueryRow(`SELECT COUNT(*) FROM audit_log`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if err := svc.Prune(ctx, time.Now().Add(-Retention)); err != nil || count() != 1 {
+		t.Fatalf("recent record pruned: %v", err)
+	}
+	if err := svc.Prune(ctx, time.Now().Add(time.Hour)); err != nil || count() != 0 {
+		t.Fatalf("old record kept: %v", err)
 	}
 }

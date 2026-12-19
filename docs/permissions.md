@@ -84,6 +84,10 @@ more-specific decision denies. Rules:
 Effects are `allow` and `deny`. A `deny` grant on a more specific key (e.g. a
 single file) revokes an inherited `allow` without walking the tree.
 
+The movie and TV catalog follows file and folder denies of `read`: listings,
+search, home, saved lists, detail pages and artwork leave out files the user may
+not read, and an item with no readable file is not found.
+
 ## API
 
 All under `/libraries/{libraryID}/permissions`; require the authenticated user

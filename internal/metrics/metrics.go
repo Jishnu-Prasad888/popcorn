@@ -62,6 +62,14 @@ func New() *Registry {
 // Observe records one completed HTTP request. method and status label the
 // request counter; dur is the handler latency.
 func (r *Registry) Observe(method string, status int, dur time.Duration) {
+	// The method is whatever the client sent; only the standard ones get their
+	// own series so requests cannot grow the registry without bound.
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+	default:
+		method = "OTHER"
+	}
 	key := method + "\x00" + itoa(status)
 	r.mu.Lock()
 	c, ok := r.series[key]

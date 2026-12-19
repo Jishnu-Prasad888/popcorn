@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,9 +31,15 @@ const (
 	rateLimitFailureThreshold = 8
 	// rateLimitLockout is how long a locked-out client waits.
 	rateLimitLockout = 60 * time.Second
-	// rateLimitMaxClients bounds tracked state; the least-recently-seen
-	// entries are pruned beyond this.
+	// rateLimitMaxClients bounds tracked state; stale entries are pruned
+	// first once it is reached.
 	rateLimitMaxClients = 4096
+	// maxConcurrentHashes caps password hashes running at once: each takes
+	// about 64 MiB, which a small board cannot afford many times over.
+	maxConcurrentHashes = 2
+	// maxLoginUsernameBytes is well above the 64 an account name may have;
+	// longer input is refused before it is stored or logged.
+	maxLoginUsernameBytes = 256
 )
 
 type clientBucket struct {
@@ -42,9 +50,10 @@ type clientBucket struct {
 }
 
 // rateLimiter is a per-client token bucket with a failed-attempt lockout.
-// The token bucket is keyed by IP alone (guards CPU exhaustion); the lockout
-// folds in the username so guessing one account cannot block other logins
-// from the same IP.
+// The token bucket is keyed by IP alone (guards CPU and memory exhaustion, so
+// varying the username buys nothing); the lockout folds in the username so
+// guessing one account cannot block other logins from the same IP. Both kinds
+// of entry share the buckets map.
 type rateLimiter struct {
 	mu      sync.Mutex
 	buckets map[string]*clientBucket
@@ -58,8 +67,44 @@ func newRateLimiter() *rateLimiter {
 	}
 }
 
+// key names a lockout entry. The username is folded as sign-in folds it, so
+// padding or re-casing a name does not start a fresh count.
 func (rl *rateLimiter) key(ip, username string) string {
-	return ip + "\x00" + username
+	return ip + "\x00" + strings.ToLower(strings.TrimSpace(username))
+}
+
+// bucket returns the entry for k, creating it and evicting others as needed to
+// stay within rateLimitMaxClients. The caller holds rl.mu.
+func (rl *rateLimiter) bucket(k string, now time.Time) *clientBucket {
+	if b, ok := rl.buckets[k]; ok {
+		return b
+	}
+	if len(rl.buckets) >= rateLimitMaxClients {
+		for old, b := range rl.buckets {
+			if now.Sub(b.lastSeen) > 2*rateLimitLockout {
+				delete(rl.buckets, old)
+			}
+		}
+		// Still full of recent entries: drop any one that is not locked out.
+		for old, b := range rl.buckets {
+			if len(rl.buckets) < rateLimitMaxClients {
+				break
+			}
+			if !now.Before(b.lockedUntil) {
+				delete(rl.buckets, old)
+			}
+		}
+		// Everything is locked out: the bound still holds.
+		for old := range rl.buckets {
+			if len(rl.buckets) < rateLimitMaxClients {
+				break
+			}
+			delete(rl.buckets, old)
+		}
+	}
+	b := &clientBucket{tokens: rateLimitCapacity, lastSeen: now}
+	rl.buckets[k] = b
+	return b
 }
 
 // allow reports whether a request from ip for username may proceed, consuming
@@ -70,30 +115,16 @@ func (rl *rateLimiter) allow(ip, username string, consume bool) (allowed bool, r
 	defer rl.mu.Unlock()
 
 	now := rl.now()
-	if len(rl.buckets) > rateLimitMaxClients {
-		for k, b := range rl.buckets {
-			if now.Sub(b.lastSeen) > 2*rateLimitLockout {
-				delete(rl.buckets, k)
-			}
-		}
+	if f, ok := rl.buckets[rl.key(ip, username)]; ok && now.Before(f.lockedUntil) {
+		return false, f.lockedUntil.Sub(now)
 	}
 
-	k := rl.key(ip, username)
-	b, ok := rl.buckets[k]
-	if !ok {
-		b = &clientBucket{tokens: rateLimitCapacity}
-		rl.buckets[k] = b
-	}
-
-	if now.Before(b.lockedUntil) {
-		return false, b.lockedUntil.Sub(now)
-	}
-
+	b := rl.bucket(ip, now)
 	b.tokens = refill(b.tokens, now, b.lastSeen)
+	b.lastSeen = now
 	if b.tokens < 1 {
 		return false, rateLimitRefill
 	}
-	b.lastSeen = now
 	if consume {
 		b.tokens--
 	}
@@ -102,15 +133,8 @@ func (rl *rateLimiter) allow(ip, username string, consume bool) (allowed bool, r
 
 // refill credits tokens for elapsed wall time, capped at capacity.
 func refill(tokens float64, now, last time.Time) float64 {
-	elapsed := now.Sub(last)
-	if elapsed < rateLimitRefill {
-		return tokens
-	}
-	tokens += float64(elapsed / rateLimitRefill)
-	if tokens > rateLimitCapacity {
-		tokens = rateLimitCapacity
-	}
-	return tokens
+	tokens += float64(now.Sub(last)) / float64(rateLimitRefill)
+	return min(tokens, rateLimitCapacity)
 }
 
 // recordFailure notes a failed attempt for ip+username, returning the lockout
@@ -120,12 +144,7 @@ func (rl *rateLimiter) recordFailure(ip, username string) (lockedFor time.Durati
 	defer rl.mu.Unlock()
 
 	now := rl.now()
-	k := rl.key(ip, username)
-	b, ok := rl.buckets[k]
-	if !ok {
-		b = &clientBucket{tokens: rateLimitCapacity}
-		rl.buckets[k] = b
-	}
+	b := rl.bucket(rl.key(ip, username), now)
 	b.lastSeen = now
 	b.consecutive++
 	if b.consecutive >= rateLimitFailureThreshold {
@@ -139,34 +158,55 @@ func (rl *rateLimiter) recordFailure(ip, username string) (lockedFor time.Durati
 func (rl *rateLimiter) recordSuccess(ip, username string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if b, ok := rl.buckets[rl.key(ip, username)]; ok {
-		b.consecutive = 0
-		b.lockedUntil = time.Time{}
-	}
+	delete(rl.buckets, rl.key(ip, username))
 }
 
-// clientIP extracts the caller address for rate limiting. RemoteAddr is
-// authoritative when the server is not proxied; when X-Forwarded-For is
-// present the rightmost (most recent) untrusted hop is used so a local
-// port-forward does not collapse every client into one bucket.
-func clientIP(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		if i := strings.LastIndex(forwarded, ","); i >= 0 {
-			forwarded = forwarded[i+1:]
+// proxiesOrDefault substitutes the loopback ranges for an unset proxy list.
+func proxiesOrDefault(p []netip.Prefix) []netip.Prefix {
+	if p != nil {
+		return p
+	}
+	return []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}
+}
+
+func (s *Server) trustedProxy(a netip.Addr) bool {
+	for _, p := range s.trustedProxies {
+		if p.Contains(a) {
+			return true
 		}
-		return strings.TrimSpace(forwarded)
 	}
-	host, _, found := strings.Cut(r.RemoteAddr, ":")
-	if !found {
-		return r.RemoteAddr
+	return false
+}
+
+// clientIP is the caller address used for rate limiting. X-Forwarded-For is
+// read only when the connection comes from a trusted proxy, since anyone can
+// send the header; the rightmost hop that is not itself a trusted proxy is the
+// client.
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
 	}
-	return host
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	addr = addr.Unmap()
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0 && s.trustedProxy(addr); i-- {
+		hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
+		}
+		addr = hop.Unmap()
+	}
+	return addr.String()
 }
 
 // limitPublicAuth guards a public auth endpoint. It returns true to proceed;
 // when false it has already written the 429 and the caller must return.
 func (s *Server) limitPublicAuth(w http.ResponseWriter, r *http.Request, username string) bool {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	allowed, retryAfter := s.ratelimit.allow(ip, username, true)
 	if allowed {
 		return true
@@ -178,4 +218,15 @@ func (s *Server) limitPublicAuth(w http.ResponseWriter, r *http.Request, usernam
 	writeError(w, s.logger, requestIDOrEmpty(r), http.StatusTooManyRequests,
 		CodeRateLimited, "Too many requests. Try again shortly.")
 	return false
+}
+
+// acquireHashSlot waits for a free password-hashing slot. It returns false,
+// with nothing to release, if the client gave up first.
+func (s *Server) acquireHashSlot(r *http.Request) (release func(), ok bool) {
+	select {
+	case s.hashSlots <- struct{}{}:
+		return func() { <-s.hashSlots }, true
+	case <-r.Context().Done():
+		return nil, false
+	}
 }

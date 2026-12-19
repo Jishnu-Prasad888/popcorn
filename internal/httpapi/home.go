@@ -23,110 +23,131 @@ func (s *Server) canEdit(r *http.Request, u *auth.User, libID string) bool {
 	return err == nil && ok
 }
 
-// resolver turns saved references into cards, loading each library's
-// listings once per request.
+// resolver is one request's view of the readable libraries: it turns saved
+// references into cards and listing keys into full cards, fetching only what is
+// asked for, with the files the caller may not read hidden.
 type resolver struct {
 	s      *Server
 	r      *http.Request
 	u      *auth.User
 	libs   map[string]*library.Library
-	movies map[string]map[string]catalog.Card
-	shows  map[string]map[string]catalog.Card
+	order  []string            // library ids
+	hidden map[string][]string // library id → files left out
+	known  map[string]*catalog.Card
+	keys   map[string][]catalog.Card // item type → every library's keys
 }
 
 func (s *Server) newResolver(r *http.Request, u *auth.User) *resolver {
-	res := &resolver{s: s, r: r, u: u, libs: map[string]*library.Library{},
-		movies: map[string]map[string]catalog.Card{}, shows: map[string]map[string]catalog.Card{}}
+	res := &resolver{s: s, r: r, u: u, libs: map[string]*library.Library{}, hidden: map[string][]string{},
+		known: map[string]*catalog.Card{}, keys: map[string][]catalog.Card{}}
 	for _, l := range s.readableLibraries(r, u) {
 		l := l
 		res.libs[l.ID] = &l
+		res.order = append(res.order, l.ID)
 	}
 	return res
 }
 
-func (res *resolver) load(libID string) bool {
-	if _, ok := res.movies[libID]; ok {
-		return true
-	}
+// open borrows a readable library's catalog; ok is false when the library is
+// not readable or not available.
+func (res *resolver) open(libID string) (*catalog.Store, func(), bool) {
 	lib, ok := res.libs[libID]
 	if !ok {
-		return false
+		return nil, nil, false
 	}
 	st, release, err := res.s.openCatalog(lib)
 	if err != nil {
-		return false
+		return nil, nil, false
 	}
-	defer release()
-	m := map[string]catalog.Card{}
-	if cards, err := st.Movies(res.r.Context(), catalog.Filter{}); err == nil {
-		for _, c := range cards {
-			m[c.ID] = c
+	hidden, done := res.hidden[libID]
+	if !done {
+		if hidden, err = res.s.deniedFiles(res.r.Context(), res.u, libID, st, "", ""); err != nil {
+			res.s.logger.Error("file permissions", "library", libID, "error", err)
+			release()
+			return nil, nil, false
 		}
+		res.hidden[libID] = hidden
 	}
-	sh := map[string]catalog.Card{}
-	if cards, err := st.Shows(res.r.Context(), catalog.Filter{}); err == nil {
-		for _, c := range cards {
-			sh[c.ID] = c
-		}
-	}
-	res.movies[libID], res.shows[libID] = m, sh
-	return true
+	return st.Hiding(hidden), release, true
 }
 
-func (res *resolver) allMovies() []catalog.Card {
-	var out []catalog.Card
-	for id := range res.libs {
-		if res.load(id) {
-			for _, c := range res.movies[id] {
-				out = append(out, c)
+// all lists the keys (see catalog.Store.Keys) of every movie or show. The
+// slice is the caller's to filter and sort.
+func (res *resolver) all(itemType string) []catalog.Card {
+	cards, ok := res.keys[itemType]
+	if !ok {
+		for _, id := range res.order {
+			st, release, ok := res.open(id)
+			if !ok {
+				continue
 			}
+			got, err := st.Keys(res.r.Context(), itemType, catalog.Filter{})
+			release()
+			if err != nil {
+				res.s.logger.Error("list catalog", "library", id, "error", err)
+				continue
+			}
+			cards = append(cards, got...)
 		}
+		res.keys[itemType] = cards
 	}
-	return out
+	return append([]catalog.Card(nil), cards...)
 }
 
-func (res *resolver) allShows() []catalog.Card {
-	var out []catalog.Card
-	for id := range res.libs {
-		if res.load(id) {
-			for _, c := range res.shows[id] {
-				out = append(out, c)
+// fetch loads the cards of the references not yet known.
+func (res *resolver) fetch(refs []userdata.Ref) {
+	want := map[string]map[string][]string{} // library → type → ids
+	for _, ref := range refs {
+		if _, ok := res.known[ref.Key()]; ok {
+			continue
+		}
+		res.known[ref.Key()] = nil // gone or not readable, unless found below
+		if want[ref.LibraryID] == nil {
+			want[ref.LibraryID] = map[string][]string{}
+		}
+		want[ref.LibraryID][ref.Type] = append(want[ref.LibraryID][ref.Type], ref.ID)
+	}
+	ctx := res.r.Context()
+	for libID, types := range want {
+		st, release, ok := res.open(libID)
+		if !ok {
+			continue
+		}
+		for itemType, ids := range types {
+			var cards []catalog.Card
+			var err error
+			switch itemType {
+			case "movie":
+				cards, err = st.Movies(ctx, catalog.Filter{IDs: ids})
+			case "show":
+				cards, err = st.Shows(ctx, catalog.Filter{IDs: ids})
+			case "episode":
+				cards, err = st.EpisodeCards(ctx, ids)
+			}
+			if err != nil {
+				res.s.logger.Error("load cards", "library", libID, "error", err)
+				continue
+			}
+			for i := range cards {
+				res.known[userdata.Ref{LibraryID: libID, Type: itemType, ID: cards[i].ID}.Key()] = &cards[i]
 			}
 		}
+		release()
 	}
-	return out
 }
 
 // card resolves one reference; ok is false when the item is gone or not
 // readable.
 func (res *resolver) card(ref userdata.Ref) (catalog.Card, bool) {
-	if !res.load(ref.LibraryID) {
-		return catalog.Card{}, false
-	}
-	switch ref.Type {
-	case "movie":
-		c, ok := res.movies[ref.LibraryID][ref.ID]
-		return c, ok
-	case "show":
-		c, ok := res.shows[ref.LibraryID][ref.ID]
-		return c, ok
-	case "episode":
-		lib := res.libs[ref.LibraryID]
-		st, release, err := res.s.openCatalog(lib)
-		if err != nil {
-			return catalog.Card{}, false
-		}
-		defer release()
-		c, err := st.EpisodeCard(res.r.Context(), ref.ID)
-		if err != nil {
-			return catalog.Card{}, false
-		}
+	res.fetch([]userdata.Ref{ref})
+	if c := res.known[ref.Key()]; c != nil {
 		return *c, true
 	}
 	return catalog.Card{}, false
 }
 
 func (res *resolver) cards(refs []userdata.Ref) []catalog.Card {
+	res.fetch(refs)
 	out := []catalog.Card{}
 	for _, ref := range refs {
 		if c, ok := res.card(ref); ok {
@@ -136,16 +157,42 @@ func (res *resolver) cards(refs []userdata.Ref) []catalog.Card {
 	return out
 }
 
+// full replaces listing keys with their full cards, keeping order and state.
+func (res *resolver) full(keys []catalog.Card) []catalog.Card {
+	refs := cardRefs(keys)
+	res.fetch(refs)
+	out := make([]catalog.Card, 0, len(keys))
+	for i, ref := range refs {
+		if c, ok := res.card(ref); ok {
+			c.State = keys[i].State
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// visible reports whether a reference is not hidden from the caller by a deny
+// on its files.
+func (res *resolver) visible(ref userdata.Ref) bool {
+	st, release, ok := res.open(ref.LibraryID)
+	if !ok {
+		return true // left to the caller's own checks
+	}
+	defer release()
+	v, err := st.Visible(res.r.Context(), ref.Type, ref.ID)
+	return err == nil && v
+}
+
 // nextUpFor returns the next episode to watch of a show.
-func (s *Server) nextUpFor(ctx context.Context, lib *library.Library, showID string, us *userState) *catalog.Card {
-	st, release, err := s.openCatalog(lib)
-	if err != nil {
-		return nil
+func (res *resolver) nextUpFor(ctx context.Context, libID, showID string, us *userState) (*catalog.Card, bool) {
+	st, release, ok := res.open(libID)
+	if !ok {
+		return nil, false
 	}
 	defer release()
 	eps, err := st.Episodes(ctx, showID, "", "")
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	us.decorate(eps)
 	return nextUp(eps)
@@ -167,8 +214,9 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request, u *auth.User
 	ctx := r.Context()
 	res := s.newResolver(r, u)
 	us := s.loadUserState(ctx, u.ID)
-	movies := res.allMovies()
-	shows := res.allShows()
+	// Choose from the listing keys; the chosen cards are filled in at the end.
+	movies := res.all("movie")
+	shows := res.all("show")
 	us.decorate(movies)
 	us.decorate(shows)
 
@@ -179,42 +227,34 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request, u *auth.User
 		}
 	}
 
-	// Continue Watching: partly watched movies and episodes, one per show.
-	var cont []catalog.Card
-	inShow := map[string]bool{}
+	// Continue Watching holds what was left part way; Next Up the episode after
+	// the one last finished. A show is in one of them, chosen by what was
+	// watched last.
+	var cont, next []catalog.Card
 	if s.userdata != nil {
 		states, _ := s.userdata.InProgress(ctx, u.ID, 40)
 		for _, st := range states {
-			if st.Type == "episode" && st.ShowID != "" {
-				if inShow[st.LibraryID+st.ShowID] {
-					continue
-				}
-				inShow[st.LibraryID+st.ShowID] = true
+			if st.Type != "movie" {
+				continue
 			}
 			if c, ok := res.card(st.Ref); ok {
 				cont = append(cont, c)
 			}
 		}
-	}
-	us.decorate(cont)
-
-	// Next Up: the next episode of shows watched recently.
-	var next []catalog.Card
-	if s.userdata != nil {
-		recent, _ := s.userdata.RecentShows(ctx, u.ID, 20)
+		recent, _ := s.userdata.RecentShows(ctx, u.ID, 40)
 		for _, ref := range recent {
-			if inShow[ref.LibraryID+ref.ID] {
-				continue
-			}
-			lib := res.libs[ref.LibraryID]
-			if lib == nil {
-				continue
-			}
-			if e := s.nextUpFor(ctx, lib, ref.ID, us); e != nil {
+			e, wrapped := res.nextUpFor(ctx, ref.LibraryID, ref.ID, us)
+			switch {
+			case e == nil:
+			case e.State != nil && e.State.PositionSecs > resumeAfterSecs:
+				cont = append(cont, *e)
+			case !wrapped:
 				next = append(next, *e)
 			}
 		}
 	}
+	us.decorate(cont)
+	sort.SliceStable(cont, func(i, j int) bool { return cont[i].State.LastPlayedAt > cont[j].State.LastPlayedAt })
 
 	// Featured: the hero. What the person is in the middle of, then new
 	// arrivals and favourites that have a backdrop.
@@ -277,16 +317,12 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request, u *auth.User
 			if h.Type != "movie" {
 				continue
 			}
-			lib := res.libs[h.LibraryID]
-			if lib == nil {
-				continue
-			}
 			src, ok := res.card(h.Ref)
 			if !ok {
 				continue
 			}
-			st, release, err := s.openCatalog(lib)
-			if err != nil {
+			st, release, ok := res.open(h.LibraryID)
+			if !ok {
 				continue
 			}
 			rel, _ := st.Related(ctx, "movie", h.ID, 20)
@@ -332,6 +368,14 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request, u *auth.User
 		}
 		sortCards(items, "rating", "")
 		add(homeRow{ID: "genre:" + g, Title: g, Kind: "cards", Items: limitCards(items, 20), Link: "/movies?genre=" + g})
+	}
+
+	for i := range rows {
+		switch rows[i].ID {
+		case "continue", "next_up", "watchlist", "because":
+		default:
+			rows[i].Items = res.full(rows[i].Items)
+		}
 	}
 
 	var cols []userdata.Collection

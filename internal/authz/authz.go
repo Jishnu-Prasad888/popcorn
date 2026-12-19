@@ -172,9 +172,17 @@ func FolderKey(libID, relPath string) string {
 	if libID == "" {
 		return ""
 	}
-	parts := strings.Split(relPath, keySep)
-	for i, p := range parts {
-		parts[i] = markerFolder + p
+	// Empty and "." components name no folder. Dropping them means "a//b/"
+	// and "a/b" get the same key, so a grant cannot be sidestepped (or
+	// silently miss) on spelling alone.
+	var parts []string
+	for _, p := range strings.Split(relPath, keySep) {
+		if p != "" && p != "." {
+			parts = append(parts, markerFolder+p)
+		}
+	}
+	if len(parts) == 0 {
+		return libID
 	}
 	return libID + keySep + strings.Join(parts, keySep)
 }

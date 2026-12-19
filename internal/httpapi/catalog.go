@@ -30,28 +30,55 @@ func (s *Server) handleListShows(w http.ResponseWriter, r *http.Request, u *auth
 }
 
 func (s *Server) listItems(w http.ResponseWriter, r *http.Request, u *auth.User, itemType string) {
+	// Filter, sort and page on the listing keys, then fetch the page's cards.
 	f := filterFromQuery(r)
+	res := s.newResolver(r, u)
+	us := s.loadUserState(r.Context(), u.ID)
+	watched, by := r.URL.Query().Get("watched"), r.URL.Query().Get("sort")
+	order := r.URL.Query().Get("order")
+	// The first page of a sort by the item's own columns is read without the
+	// rest of the catalog; anything else needs every match's keys.
+	need := 0
+	if limit := intParam(r, "limit", 0); limit > 0 && limit <= 1000 && watched == "" {
+		need = min(max(intParam(r, "offset", 0), 0), 1<<30) + limit
+	}
 	var cards []catalog.Card
-	err := s.eachCatalog(r, u, func(lib *library.Library, st *catalog.Store) error {
+	total := 0
+	for _, id := range res.order {
+		st, release, ok := res.open(id)
+		if !ok {
+			continue
+		}
 		var got []catalog.Card
+		var n int
+		var paged bool
 		var err error
-		if itemType == "show" {
-			got, err = st.Shows(r.Context(), f)
-		} else {
-			got, err = st.Movies(r.Context(), f)
+		if need > 0 {
+			got, n, paged, err = st.Page(r.Context(), itemType, f, by, sortsDescending(by, order), need)
+		}
+		if err == nil && !paged {
+			got, err = st.Keys(r.Context(), itemType, f)
+			n = len(got)
+		}
+		release()
+		if err != nil {
+			s.writeCatalogError(w, r, err)
+			return
 		}
 		cards = append(cards, got...)
-		return err
-	})
-	if err != nil {
-		s.writeCatalogError(w, r, err)
-		return
+		total += n
 	}
-	us := s.loadUserState(r.Context(), u.ID)
-	us.decorate(cards)
-	cards = applyWatched(cards, r.URL.Query().Get("watched"))
-	sortCards(cards, r.URL.Query().Get("sort"), r.URL.Query().Get("order"))
-	page, total := paginate(cards, r)
+	if watched != "" || by == "played" {
+		us.decorate(cards)
+	}
+	cards = applyWatched(cards, watched)
+	if watched != "" {
+		total = len(cards)
+	}
+	sortCards(cards, by, order)
+	page, _ := paginate(cards, r)
+	page = res.full(page)
+	us.decorate(page)
 	writeJSON(w, s.logger, http.StatusOK, map[string]any{"items": page, "total": total})
 }
 
@@ -111,6 +138,10 @@ func (s *Server) handleGetMovie(w http.ResponseWriter, r *http.Request, u *auth.
 		return
 	}
 	defer release()
+	st, ok = s.hideDeniedOr500(w, r, u, lib.ID, st)
+	if !ok {
+		return
+	}
 	m, err := st.Movie(r.Context(), r.PathValue("movieID"))
 	if err != nil {
 		s.writeCatalogError(w, r, err)
@@ -124,17 +155,12 @@ func (s *Server) handleGetMovie(w http.ResponseWriter, r *http.Request, u *auth.
 	us := s.loadUserState(r.Context(), u.ID)
 	m.State = us.stateFor(lib.ID, "movie", m.ID, 0)
 	us.decorate(related)
-	var history []userdata.HistoryEntry
+	history := []userdata.HistoryEntry{}
 	if s.userdata != nil {
-		all, _ := s.userdata.History(r.Context(), u.ID, 500, 0)
-		for _, h := range all {
-			if h.LibraryID == lib.ID && h.Type == "movie" && h.ID == m.ID {
-				history = append(history, h)
-			}
+		ref := userdata.Ref{LibraryID: lib.ID, Type: "movie", ID: m.ID}
+		if h, err := s.userdata.ItemHistory(r.Context(), u.ID, ref, 500); err == nil {
+			history = h
 		}
-	}
-	if history == nil {
-		history = []userdata.HistoryEntry{}
 	}
 	writeJSON(w, s.logger, http.StatusOK, map[string]any{"movie": m, "related": related, "history": history,
 		"can_edit": s.canEdit(r, u, lib.ID)})
@@ -150,6 +176,10 @@ func (s *Server) handleGetShow(w http.ResponseWriter, r *http.Request, u *auth.U
 		return
 	}
 	defer release()
+	st, ok = s.hideDeniedOr500(w, r, u, lib.ID, st)
+	if !ok {
+		return
+	}
 	sh, err := st.Show(r.Context(), r.PathValue("showID"))
 	if err != nil {
 		s.writeCatalogError(w, r, err)
@@ -176,7 +206,7 @@ func (s *Server) handleGetShow(w http.ResponseWriter, r *http.Request, u *auth.U
 		c := perSeason[sh.Seasons[i].ID]
 		sh.Seasons[i].State = &catalog.UserState{UnplayedCount: c[0] - c[1], Played: c[0] > 0 && c[0] == c[1]}
 	}
-	next := nextUp(episodes)
+	next, _ := nextUp(episodes)
 	related, _ := st.Related(r.Context(), "show", sh.ID, 16)
 	us.decorate(related)
 	if related == nil {
@@ -186,42 +216,56 @@ func (s *Server) handleGetShow(w http.ResponseWriter, r *http.Request, u *auth.U
 		"can_edit": s.canEdit(r, u, lib.ID)})
 }
 
-// nextUp picks the episode to continue a show with: an episode in progress,
-// else the first unwatched one after the last watched, else the first
-// unwatched. Specials are skipped unless everything else is watched.
-func nextUp(episodes []catalog.Card) *catalog.Card {
-	var inProgress *catalog.Card
-	lastPlayed := ""
-	lastIdx := -1
+// resumeAfterSecs is how far into an item a position is worth resuming; the
+// first moments are a glance, not a start.
+const resumeAfterSecs = userdata.ResumeAfterSecs
+
+// nextUp picks the episode to continue a show with. What was watched last
+// decides: that episode if it was left part way, else the one after it. An
+// older half-watched episode does not pull the viewer back. wrapped is true
+// when nothing follows and an earlier, skipped episode is offered instead.
+// Specials are not offered unless one was left part way last.
+func nextUp(episodes []catalog.Card) (next *catalog.Card, wrapped bool) {
+	part := func(e *catalog.Card) bool { return e.State != nil && e.State.PositionSecs > resumeAfterSecs }
+	played := func(e *catalog.Card) bool { return e.State != nil && e.State.Played }
+
+	last, marked := -1, -1
 	for i := range episodes {
 		e := &episodes[i]
-		if e.State == nil {
+		finished := played(e) && e.SeasonNumber != 0
+		if !part(e) && !finished {
 			continue
 		}
-		if e.State.PositionSecs > 0 && !e.State.Played {
-			if inProgress == nil || e.State.LastPlayedAt > inProgress.State.LastPlayedAt {
-				inProgress = e
-			}
+		// Marked watched by hand: no time of watching.
+		if e.State.LastPlayedAt == "" {
+			marked = i
+			continue
 		}
-		if e.State.Played && e.State.LastPlayedAt >= lastPlayed && e.SeasonNumber != 0 {
-			lastPlayed = e.State.LastPlayedAt
-			lastIdx = i
+		if last < 0 || e.State.LastPlayedAt >= episodes[last].State.LastPlayedAt {
+			last = i
 		}
 	}
-	if inProgress != nil {
-		return inProgress
+	if last < 0 {
+		last = marked
 	}
-	for i := lastIdx + 1; i < len(episodes); i++ {
-		if episodes[i].SeasonNumber != 0 && (episodes[i].State == nil || !episodes[i].State.Played) {
-			return &episodes[i]
+	rewatching := false
+	if last >= 0 {
+		if part(&episodes[last]) {
+			return &episodes[last], false
+		}
+		rewatching = episodes[last].State.PlayCount > 1
+	}
+	for i := last + 1; i < len(episodes); i++ {
+		if episodes[i].SeasonNumber != 0 && (rewatching || !played(&episodes[i])) {
+			return &episodes[i], false
 		}
 	}
 	for i := range episodes {
-		if episodes[i].SeasonNumber != 0 && (episodes[i].State == nil || !episodes[i].State.Played) {
-			return &episodes[i]
+		if episodes[i].SeasonNumber != 0 && !played(&episodes[i]) {
+			return &episodes[i], true
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // handleSeasonEpisodes — GET /api/v1/libraries/{id}/seasons/{seasonID}/episodes
@@ -231,6 +275,10 @@ func (s *Server) handleSeasonEpisodes(w http.ResponseWriter, r *http.Request, u 
 		return
 	}
 	defer release()
+	st, ok = s.hideDeniedOr500(w, r, u, lib.ID, st)
+	if !ok {
+		return
+	}
 	season, err := st.Season(r.Context(), r.PathValue("seasonID"))
 	if err != nil {
 		s.writeCatalogError(w, r, err)
@@ -257,6 +305,10 @@ func (s *Server) handleGetEpisode(w http.ResponseWriter, r *http.Request, u *aut
 		return
 	}
 	defer release()
+	st, ok = s.hideDeniedOr500(w, r, u, lib.ID, st)
+	if !ok {
+		return
+	}
 	e, err := st.Episode(r.Context(), r.PathValue("episodeID"))
 	if err != nil {
 		s.writeCatalogError(w, r, err)
@@ -363,12 +415,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, u *auth.Us
 		}
 		movies = append(movies, dedupe(m)...)
 		shows = append(shows, dedupe(sh)...)
-		ep, err := st.Episodes(ctx, "", "", q)
+		ep, err := st.SearchEpisodes(ctx, q, 30)
 		if err != nil {
 			return err
-		}
-		if len(ep) > 30 {
-			ep = ep[:30]
 		}
 		episodes = append(episodes, ep...)
 		ppl, err := st.SearchPeople(ctx, q, 20)
@@ -387,18 +436,23 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, u *auth.Us
 	us.decorate(shows)
 	us.decorate(episodes)
 	rank := func(cards []catalog.Card) {
-		lq := strings.ToLower(q)
 		sort.SliceStable(cards, func(i, j int) bool {
-			ai := strings.HasPrefix(strings.ToLower(cards[i].Title), lq)
-			aj := strings.HasPrefix(strings.ToLower(cards[j].Title), lq)
-			if ai != aj {
-				return ai
+			ri, rj := catalog.MatchRank(cards[i].Title, q), catalog.MatchRank(cards[j].Title, q)
+			if ri != rj {
+				return ri < rj
 			}
 			return cards[i].Rating > cards[j].Rating
 		})
 	}
 	rank(movies)
 	rank(shows)
+	sort.SliceStable(people, func(i, j int) bool {
+		ri, rj := catalog.MatchRank(people[i].Name, q), catalog.MatchRank(people[j].Name, q)
+		if ri != rj {
+			return ri < rj
+		}
+		return people[i].Credits > people[j].Credits
+	})
 	if movies == nil {
 		movies = []catalog.Card{}
 	}
@@ -455,7 +509,16 @@ func (s *Server) handleGetArtwork(w http.ResponseWriter, r *http.Request, u *aut
 	if !ok {
 		return
 	}
-	p, inLib, err := st.ArtworkPath(r.Context(), itemType, r.PathValue("itemID"), kind)
+	itemID := r.PathValue("itemID")
+	readable, err := s.itemReadable(r.Context(), u, lib.ID, st, itemType, itemID)
+	var p string
+	var inLib bool
+	if err == nil && !readable {
+		err = catalog.ErrNotFound
+	}
+	if err == nil {
+		p, inLib, err = st.ArtworkPath(r.Context(), itemType, itemID, kind)
+	}
 	release()
 	if err != nil {
 		s.writeCatalogError(w, r, err)
@@ -470,7 +533,7 @@ func (s *Server) handleGetArtwork(w http.ResponseWriter, r *http.Request, u *aut
 		s.writeCatalogError(w, r, catalog.ErrNotFound)
 		return
 	}
-	serveImageFile(w, r, full)
+	serveArtwork(w, r, popcornDirOf(lib), full)
 }
 
 func withinDir(base, p string) bool {

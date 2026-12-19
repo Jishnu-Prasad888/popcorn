@@ -206,7 +206,18 @@ minutes; one waiting on its destination retries every 10. `GET
 /api/v1/backups/status` reports what is pending (`files`, `bytes`,
 `largest_bytes`).
 
+## Consistency and disk space
+
+Databases are copied with SQLite's `VACUUM INTO` and checked with
+`integrity_check`; a database that fails the check fails the backup. Backups and
+restores stop before using the last 512 MiB (or 5%) of a local disk, and the
+folder of a failed backup is removed.
+
 ## Restore
+
+The destination must be a new or empty directory that does not overlap the
+server's data directory or any library. A restore that has started runs to the
+end even if the request is cancelled.
 
 `POST /api/v1/backups/{id}/restore` with `{"destination": "<abs-path>"}` streams
 every entry back to plaintext under the destination (a folder on the server,

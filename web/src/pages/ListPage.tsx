@@ -33,7 +33,7 @@ const COPY: Record<ListName, { title: string; empty: string; hint: string }> = {
 
 /** The watchlist or favourites. */
 export function ListPage({ list }: { list: ListName }) {
-  const res = useResource(() => getList(list), [list]);
+  const res = useResource(() => getList(list), [list], true, 'list');
   const { iface } = usePreferences();
   const copy = COPY[list];
   return (
@@ -64,7 +64,7 @@ export function ListPage({ list }: { list: ListName }) {
 
 /** What the person watched, newest first. */
 export function HistoryPage() {
-  const res = useResource(() => getHistory(300), []);
+  const res = useResource(() => getHistory(300), [], true, 'history');
   const toast = useToast();
   const remove = async (id: number) => {
     try {

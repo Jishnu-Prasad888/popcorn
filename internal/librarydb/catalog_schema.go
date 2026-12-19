@@ -258,6 +258,16 @@ CREATE TABLE IF NOT EXISTS credits (
 
 CREATE INDEX IF NOT EXISTS credits_person_idx ON credits (person_id, role);
 
+-- frame_failures are video files ffmpeg could not take a picture from, at the
+-- size and modification time they had. They are not tried again until the file
+-- changes.
+CREATE TABLE IF NOT EXISTS frame_failures (
+	file_id    TEXT PRIMARY KEY REFERENCES indexed_files(id) ON DELETE CASCADE,
+	size_bytes INTEGER NOT NULL,
+	mod_time   TEXT NOT NULL,
+	failed_at  TEXT NOT NULL
+);
+
 -- artwork records the image to show for each item and kind. path is relative
 -- to .popcorn/ for provider downloads, uploads and generated frames, and
 -- relative to the library root for local artwork (poster.jpg next to the

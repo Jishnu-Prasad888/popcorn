@@ -1,7 +1,16 @@
-import { useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { Check, ChevronLeft, ChevronRight, Film, Play, Star, Tv } from 'lucide-react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  EllipsisVertical,
+  Film,
+  Play,
+  Star,
+  Tv,
+} from 'lucide-react';
 
 import {
   episodeCode,
@@ -15,6 +24,7 @@ import {
 } from '../../api/media';
 import type { Card } from '../../api/media';
 import { useCardMenu } from './CardMenu';
+import { artImage, SIZES } from '../../lib/artwork';
 import './media.css';
 
 /** A thin purple-to-pink bar showing how far into an item someone is. */
@@ -34,11 +44,49 @@ export function SignalBar({ value, className = '' }: { value: number; className?
   );
 }
 
-function Img({ src, alt, fallback }: { src: string | null; alt: string; fallback: ReactNode }) {
+function Img({
+  src,
+  alt,
+  fallback,
+  sizes,
+}: {
+  src: string | null;
+  alt: string;
+  fallback: ReactNode;
+  sizes: string;
+}) {
   const [failed, setFailed] = useState(false);
   if (!src || failed) return <span className="card-fallback">{fallback}</span>;
   return (
-    <img src={src} alt={alt} loading="lazy" decoding="async" onError={() => setFailed(true)} />
+    <img
+      {...artImage(src, sizes)}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+/** Opens the card's menu where there is no right-click: touch screens. */
+export function CardMenuButton({
+  title,
+  onClick,
+}: {
+  title: string;
+  onClick: (e: MouseEvent<HTMLElement>) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="icon-button card-menu-button"
+      aria-label={`Actions for ${title}`}
+      aria-haspopup="menu"
+      data-nav-skip
+      onClick={onClick}
+    >
+      <EllipsisVertical size={18} aria-hidden="true" />
+    </button>
   );
 }
 
@@ -101,19 +149,20 @@ export function PosterCard({ c: item, sub }: { c: Card; sub?: string }) {
       {element}
       <div className="poster-wrap">
         <Link to={itemPath(c)} className="poster-frame" aria-label={title}>
-          <Img src={posterOf(c)} alt="" fallback={<Placeholder c={c} />} />
+          <Img src={posterOf(c)} alt="" sizes={SIZES.poster} fallback={<Placeholder c={c} />} />
           <Badge c={c} />
           {!c.available && <span className="card-offline">Offline</span>}
           <SignalBar value={progressOf(c)} className="poster-signal" />
         </Link>
         {(c.type === 'movie' || c.type === 'episode') && c.available && (
-          <Link to={playPath(c)} className="card-play" aria-label={`Play ${title}`}>
+          <Link to={playPath(c)} className="card-play" aria-label={`Play ${title}`} data-nav-skip>
             <Play size={18} fill="currentColor" />
           </Link>
         )}
+        <CardMenuButton title={title} onClick={onContextMenu} />
       </div>
       <div className="card-meta">
-        <Link to={itemPath(c)} className="card-title">
+        <Link to={itemPath(c)} className="card-title" data-nav-skip>
           {title}
         </Link>
         <p className="card-sub">
@@ -147,7 +196,7 @@ export function LandscapeCard({ c: item, playable = true }: { c: Card; playable?
         className="landscape-frame"
         aria-label={`${playable ? 'Play' : 'Open'} ${title}${c.type === 'episode' ? `, ${sub}` : ''}`}
       >
-        <Img src={landscapeOf(c)} alt="" fallback={<Placeholder c={c} />} />
+        <Img src={landscapeOf(c)} alt="" sizes={SIZES.landscape} fallback={<Placeholder c={c} />} />
         {playable && (
           <span className="landscape-play" aria-hidden="true">
             <Play size={22} fill="currentColor" />
@@ -156,8 +205,9 @@ export function LandscapeCard({ c: item, playable = true }: { c: Card; playable?
         <Badge c={c} />
         <SignalBar value={progressOf(c)} className="landscape-signal" />
       </Link>
+      <CardMenuButton title={title} onClick={onContextMenu} />
       <div className="card-meta">
-        <Link to={itemPath(c)} className="card-title">
+        <Link to={itemPath(c)} className="card-title" data-nav-skip>
           {title}
         </Link>
         <p className="card-sub">{sub}</p>
@@ -226,8 +276,34 @@ export function CardGrid({ items, view = 'grid' }: { items: Card[]; view?: strin
       </ul>
     );
   }
+  return <PosterGrid items={items} />;
+}
+
+/** Title and subtitle under a poster, in pixels. */
+const CARD_META = 54;
+
+/**
+ * Cards off screen are not rendered (content-visibility in media.css). The
+ * grid tells them how tall they will be, so the scrollbar and a restored
+ * scroll position stay true.
+ */
+function PosterGrid({ items }: { items: Card[] }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const grid = ref.current;
+    if (!grid || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const width = (grid.firstElementChild as HTMLElement | null)?.offsetWidth;
+      if (width)
+        grid.style.setProperty('--card-height', `${Math.round(width * 1.5) + CARD_META}px`);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, []);
   return (
-    <div className="card-grid">
+    <div className="card-grid" ref={ref}>
       {items.map((c) => (
         <PosterCard key={c.library_id + c.id} c={c} />
       ))}
@@ -242,7 +318,7 @@ function ListRow({ c: item }: { c: Card }) {
     <div className="list-row" onContextMenu={onContextMenu}>
       {element}
       <Link to={itemPath(c)} className="list-thumb" aria-hidden="true" tabIndex={-1}>
-        <Img src={posterOf(c)} alt="" fallback={<Placeholder c={c} />} />
+        <Img src={posterOf(c)} alt="" sizes={SIZES.thumb} fallback={<Placeholder c={c} />} />
       </Link>
       <div className="list-body">
         <Link to={itemPath(c)} className="card-title">
@@ -273,6 +349,7 @@ function ListRow({ c: item }: { c: Card }) {
             <Check size={12} strokeWidth={3} aria-hidden="true" /> Watched
           </span>
         )}
+        <CardMenuButton title={c.title} onClick={onContextMenu} />
       </div>
     </div>
   );

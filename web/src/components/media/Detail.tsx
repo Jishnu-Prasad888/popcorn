@@ -8,6 +8,7 @@ import { audioLabel, codecName } from '../../lib/mediaFormat';
 import { formatBytes } from '../../api/types';
 import { Facts } from './Hero';
 import { useCardMenu, usePersonMenu } from './CardMenu';
+import { artImage } from '../../lib/artwork';
 import './detail.css';
 
 /** The top of a detail page: backdrop, poster, title, facts and actions. */
@@ -37,7 +38,11 @@ export function DetailHeader({
       </div>
       <div className="detail-head-inner">
         <div className="detail-poster">
-          {poster ? <img src={poster} alt="" /> : <span className="card-fallback" />}
+          {poster ? (
+            <img {...artImage(poster, '(max-width: 599px) 40vw, 260px')} alt="" />
+          ) : (
+            <span className="card-fallback" />
+          )}
         </div>
         <div className="detail-main">
           {eyebrow && <div className="detail-eyebrow">{eyebrow}</div>}

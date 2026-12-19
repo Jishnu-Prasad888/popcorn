@@ -2,11 +2,13 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/auth"
 	"github.com/Jishnu-Prasad888/popcorn/internal/backups"
+	"github.com/Jishnu-Prasad888/popcorn/internal/diskspace"
 )
 
 // backupResponse is the API representation of a backup record.
@@ -159,6 +161,11 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	rec, err := s.backups.Restore(r.Context(), r.PathValue("id"), req.Destination)
+	if errors.Is(err, diskspace.ErrNoSpace) {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusInsufficientStorage,
+			codeInsufficientStorage, "Restore failed: "+err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest, CodeBadRequest,
 			"Restore failed: "+err.Error())

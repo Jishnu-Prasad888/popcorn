@@ -232,7 +232,7 @@ Content-Type: image/jpeg
 ------…WebKitFormBoundary…--
 ```
 
-- `file` part required; `path` optional (defaults to the filename part).
+- Send `path` first, then `file`; both parts are required.
 - Success → `201 Created` with `{ "file": { … } }`.
 - Max upload size is configurable server-side (`POPCORN_MAX_UPLOAD_BYTES`),
   default generous; oversized bodies → `413 PAYLOAD_TOO_LARGE`.

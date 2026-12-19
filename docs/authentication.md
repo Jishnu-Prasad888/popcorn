@@ -95,8 +95,11 @@ JSON.
 Public authentication endpoints (`/auth/login`, `/auth/bootstrap`, and share
 authentication) are rate limited per client: an in-process token bucket with a
 per-account failed-attempt lockout, returning `429 RATE_LIMITED` (and
-`Retry-After`) once limits are exceeded. This is the single-instance default;
-behind a reverse proxy, use that layer for cluster-wide policy.
+`Retry-After`) once limits are exceeded. The budget is per client address (see
+`POPCORN_TRUSTED_PROXIES` in [deployment.md](deployment.md)), the lockout per
+address and account, and at most two passwords are hashed at once. This is the
+single-instance default; behind a reverse proxy, use that layer for
+cluster-wide policy.
 
 State-changing requests are additionally checked: a present `Origin` header
 must match the request host or the request is rejected with `403 FORBIDDEN`.

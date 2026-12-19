@@ -52,15 +52,19 @@ func (s *Server) readableLibraries(r *http.Request, u *auth.User) []library.Libr
 	return out
 }
 
-// eachCatalog runs fn over every readable library's catalog. A library whose
-// database cannot be opened (an unplugged disk) is skipped.
+// eachCatalog runs fn over every readable library's catalog, with the files
+// the caller may not read hidden. A library whose database cannot be opened (an
+// unplugged disk) is skipped.
 func (s *Server) eachCatalog(r *http.Request, u *auth.User, fn func(lib *library.Library, st *catalog.Store) error) error {
 	for _, lib := range s.readableLibraries(r, u) {
 		st, release, err := s.openCatalog(&lib)
 		if err != nil {
 			continue
 		}
-		err = fn(&lib, st)
+		st, err = s.hideDenied(r.Context(), u, lib.ID, st)
+		if err == nil {
+			err = fn(&lib, st)
+		}
 		release()
 		if err != nil {
 			return err
@@ -115,21 +119,77 @@ func (s *Server) badRequest(w http.ResponseWriter, r *http.Request, msg string) 
 	writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest, CodeBadRequest, msg)
 }
 
-// userState is a person's state across items, loaded once per request.
+// userState is a person's state for the items a request shows, fetched as
+// they are asked for.
 type userState struct {
+	ctx    context.Context
+	store  *userdata.Store
+	userID string
+	loaded map[string]bool // Ref.Key() of the items already fetched
+	all    bool            // everything is loaded
 	states map[string]*userdata.State
 	lists  map[string]map[string]bool
 	byShow map[string][]*userdata.State // library/show id → episode states
 }
 
 func (s *Server) loadUserState(ctx context.Context, userID string) *userState {
-	us := &userState{states: map[string]*userdata.State{}, lists: map[string]map[string]bool{},
+	return &userState{ctx: ctx, store: s.userdata, userID: userID, loaded: map[string]bool{},
+		states: map[string]*userdata.State{}, lists: map[string]map[string]bool{},
 		byShow: map[string][]*userdata.State{}}
-	if s.userdata == nil {
-		return us
+}
+
+// fetch loads the state of the items not yet loaded. On an error they show as
+// untouched.
+func (us *userState) fetch(refs ...userdata.Ref) {
+	if us.store == nil || us.all {
+		return
 	}
-	if st, err := s.userdata.States(ctx, userID); err == nil {
+	var want, shows []userdata.Ref
+	for _, r := range refs {
+		if k := r.Key(); !us.loaded[k] {
+			us.loaded[k] = true
+			want = append(want, r)
+			if r.Type == "show" {
+				shows = append(shows, r)
+			}
+		}
+	}
+	if len(want) == 0 {
+		return
+	}
+	if len(want) > wholeStateAbove {
+		us.fetchAll()
+		return
+	}
+	if st, err := us.store.StatesFor(us.ctx, us.userID, want); err == nil {
+		for _, v := range st {
+			us.states[v.Key()] = v
+		}
+	}
+	if len(shows) > 0 {
+		if st, err := us.store.ShowStates(us.ctx, us.userID, shows); err == nil {
+			for _, v := range st {
+				k := v.LibraryID + "/" + v.ShowID
+				us.byShow[k] = append(us.byShow[k], v)
+			}
+		}
+	}
+	if l, err := us.store.ListMembershipFor(us.ctx, us.userID, want); err == nil {
+		for k, v := range l {
+			us.lists[k] = v
+		}
+	}
+}
+
+// wholeStateAbove is how many items are cheaper to answer by reading all of a
+// person's state than by looking each one up (a filter over a whole catalog).
+const wholeStateAbove = 1000
+
+func (us *userState) fetchAll() {
+	us.all = true
+	if st, err := us.store.States(us.ctx, us.userID); err == nil {
 		us.states = st
+		us.byShow = map[string][]*userdata.State{}
 		for _, v := range st {
 			if v.Type == "episode" && v.ShowID != "" {
 				k := v.LibraryID + "/" + v.ShowID
@@ -137,13 +197,13 @@ func (s *Server) loadUserState(ctx context.Context, userID string) *userState {
 			}
 		}
 	}
-	if l, err := s.userdata.ListMembership(ctx, userID); err == nil {
+	if l, err := us.store.ListMembership(us.ctx, us.userID); err == nil {
 		us.lists = l
 	}
-	return us
 }
 
 func (us *userState) stateFor(libID, itemType, id string, episodeCount int) *catalog.UserState {
+	us.fetch(userdata.Ref{LibraryID: libID, Type: itemType, ID: id})
 	key := libID + "/" + itemType + "/" + id
 	out := &catalog.UserState{}
 	if st, ok := us.states[key]; ok {
@@ -172,23 +232,37 @@ func (us *userState) stateFor(libID, itemType, id string, episodeCount int) *cat
 }
 
 func (us *userState) decorate(cards []catalog.Card) {
+	us.fetch(cardRefs(cards)...)
 	for i := range cards {
 		c := &cards[i]
 		c.State = us.stateFor(c.LibraryID, c.Type, c.ID, c.EpisodeCount)
 	}
 }
 
+func cardRefs(cards []catalog.Card) []userdata.Ref {
+	refs := make([]userdata.Ref, len(cards))
+	for i, c := range cards {
+		refs[i] = userdata.Ref{LibraryID: c.LibraryID, Type: c.Type, ID: c.ID}
+	}
+	return refs
+}
+
+// sortsDescending reports the direction of a sort.
+func sortsDescending(by, order string) bool {
+	if order == "" {
+		switch by {
+		case "release", "rating", "added", "size", "played", "updated":
+			return true
+		}
+	}
+	return order == "desc"
+}
+
 // sortCards orders a listing. sort is title, release, rating, added,
 // runtime, size, played (last played), random; order asc or desc (each sort
 // has a natural default).
 func sortCards(cards []catalog.Card, by, order string) {
-	desc := order == "desc"
-	if order == "" {
-		switch by {
-		case "release", "rating", "added", "size", "played", "updated":
-			desc = true
-		}
-	}
+	desc := sortsDescending(by, order)
 	key := func(c *catalog.Card) string {
 		t := c.SortTitle
 		if t == "" {

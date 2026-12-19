@@ -142,6 +142,9 @@ All settings use the `POPCORN_` prefix.
 | `POPCORN_LOG_LEVEL`      | `info`                             | `debug`, `info`, `warn`, or `error`     |
 | `POPCORN_WEB_DIST`       | *(embedded frontend)*              | Serve an on-disk build instead (dev)    |
 | `POPCORN_COOKIE_SECURE`  | `false`                            | Force `Secure` on session cookies (TLS-terminating proxy) |
+| `POPCORN_TRUSTED_PROXIES` | loopback                        | Reverse proxies (IPs or CIDRs) whose `X-Forwarded-For` is believed; `none` trusts nobody |
+| `POPCORN_METRICS_TOKEN`  | *(none)*                           | Bearer token for scraping `/api/v1/metrics` from another machine |
+| `POPCORN_SCAN_INTERVAL_SEC` | `900`                           | How often libraries are rescanned (`0` disables) |
 | `POPCORN_BACKUP_DIR`     | *(disabled)*                       | Starting local backup folder; the Backups page can set a folder, mounted drive, SFTP, FTP or SMB destination instead |
 | `POPCORN_BACKUP_KEEP`    | `4`                                | Completed backups retained; older are pruned |
 | `POPCORN_BACKUP_INTERVAL_MIN` | `0`                            | Starting backup interval in minutes (`0` = manual only); the Backups page also offers daily/weekly schedules and size triggers |
@@ -152,7 +155,9 @@ All settings use the `POPCORN_` prefix.
 | `POPCORN_OMDB_API_KEY`   | *(none)*                           | OMDb key for IMDb ratings (optional) |
 | `POPCORN_METADATA_LANGUAGE` | `en-US`                         | Language for titles and plots |
 | `POPCORN_METADATA_REGION` | `US`                              | Region for release dates and age ratings |
-| `POPCORN_MAX_TRANSCODES` | `3`                                | Conversions that may run at once |
+| `POPCORN_MAX_TRANSCODES` | `3`                                | Remuxes, and transcodes, that may run at once (a Raspberry Pi runs one software transcode) |
+| `POPCORN_HLS_DIR`        | *`<data dir>/hls`*                 | Where HLS segments are kept while watched; a tmpfs spares an SD card |
+| `POPCORN_HLS_MAX_MB`     | `2048`                             | Disk the HLS segments may use |
 | `POPCORN_VIDEO_ENCODER`  | `libx264`                          | `libx264`, `h264_nvenc`, `h264_qsv` or `h264_vaapi` |
 | `POPCORN_TRANSCODE_PRESET` | `veryfast`                       | x264 preset for software transcodes |
 | `POPCORN_HW_DEVICE`      | *(none)*                           | Device for VAAPI, e.g. `/dev/dri/renderD128` |

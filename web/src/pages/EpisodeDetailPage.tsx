@@ -26,7 +26,7 @@ import '../components/media/detail.css';
 
 export default function EpisodeDetailPage() {
   const { lib = '', id = '' } = useParams();
-  const res = useResource(() => getEpisode(lib, id), [lib, id]);
+  const res = useResource(() => getEpisode(lib, id), [lib, id], true, 'episode');
   const [moving, setMoving] = useState(false);
 
   if (res.loading && !res.data)

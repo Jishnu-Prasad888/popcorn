@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Jishnu-Prasad888/popcorn/internal/likeutil"
 )
@@ -42,20 +44,17 @@ func (s *FileStore) List(ctx context.Context, opts ListOptions) (*Page, error) {
 		folderPath := filepath.ToSlash(opts.FolderPath)
 		esc := likeutil.Escape(folderPath) + "/%"
 		lo, hi := likeutil.PrefixRange(folderPath + "/")
-		conditions = append(conditions, "rel_path >= ? AND rel_path < ?")
-		args = append(args, lo, hi)
 		if opts.Recursive {
-			conditions = append(conditions, "rel_path LIKE ? "+likeutil.EscapeClause)
-			args = append(args, esc)
+			conditions = append(conditions, "rel_path >= ? AND rel_path < ? AND rel_path LIKE ? "+likeutil.EscapeClause)
+			args = append(args, lo, hi, esc)
 		} else {
-			// Direct children only: folder/name (no further slash after folder/).
-			conditions = append(conditions,
-				"rel_path LIKE ? "+likeutil.EscapeClause+" AND rel_path NOT LIKE ? "+likeutil.EscapeClause)
-			args = append(args, esc, likeutil.Escape(folderPath)+"/%/%")
+			// Direct children only.
+			conditions = append(conditions, "parent_dir = ?")
+			args = append(args, folderPath+"/")
 		}
 	} else if !opts.Recursive && (opts.FolderPath == "" || opts.FolderPath == ".") {
-		// Root-level files only (no slash in rel_path).
-		conditions = append(conditions, "rel_path NOT LIKE '%/%'")
+		// Root-level files only.
+		conditions = append(conditions, "parent_dir = ''")
 	}
 
 	// Media type filter. The type is stored on the row by the indexer rather
@@ -174,27 +173,57 @@ func (s *FileStore) List(ctx context.Context, opts ListOptions) (*Page, error) {
 	return page, nil
 }
 
-// countFiles returns an approximate total for the given filter options.
+// countCacheSize bounds the number of remembered listing totals.
+const countCacheSize = 256
+
+type countKey struct {
+	db        *sql.DB
+	status    FileStatus
+	folder    string
+	recursive bool
+	mediaType MediaType
+}
+
+type countValue struct {
+	revision int64
+	n        int
+}
+
+var (
+	countMu    sync.Mutex
+	countCache = map[countKey]countValue{}
+)
+
+// countFiles returns the total for the given filter options. It is asked for
+// with every page, so it is counted once and remembered until the index
+// changes.
 func (s *FileStore) countFiles(ctx context.Context, opts ListOptions) (int, error) {
-	var conditions []string
-	var args []any
-	conditions = append(conditions, "status = ?")
-	args = append(args, string(opts.Status))
+	var revision int64
+	if err := s.db.QueryRowContext(ctx, `SELECT rev FROM index_revision`).Scan(&revision); err != nil {
+		return 0, err
+	}
+	key := countKey{s.db, opts.Status, opts.FolderPath, opts.Recursive, opts.Type}
+	countMu.Lock()
+	cached, ok := countCache[key]
+	countMu.Unlock()
+	if ok && cached.revision == revision {
+		return cached.n, nil
+	}
+
+	conditions := []string{"status = ?"}
+	args := []any{string(opts.Status)}
 	if opts.FolderPath != "" && opts.FolderPath != "." {
 		folderPath := filepath.ToSlash(opts.FolderPath)
-		lo, hi := likeutil.PrefixRange(folderPath + "/")
-		conditions = append(conditions, "rel_path >= ? AND rel_path < ?")
-		args = append(args, lo, hi)
 		if opts.Recursive {
-			conditions = append(conditions, "rel_path LIKE ? "+likeutil.EscapeClause)
-			args = append(args, likeutil.Escape(folderPath)+"/%")
+			lo, hi := likeutil.PrefixRange(folderPath + "/")
+			conditions = append(conditions, "rel_path >= ? AND rel_path < ? AND rel_path LIKE ? "+likeutil.EscapeClause)
+			args = append(args, lo, hi, likeutil.Escape(folderPath)+"/%")
 		} else {
-			conditions = append(conditions,
-				"rel_path LIKE ? "+likeutil.EscapeClause+" AND rel_path NOT LIKE ? "+likeutil.EscapeClause)
-			args = append(args, likeutil.Escape(folderPath)+"/%", likeutil.Escape(folderPath)+"/%/%")
+			conditions = append(conditions, "parent_dir = ?")
+			args = append(args, folderPath+"/")
 		}
 	} else if !opts.Recursive {
-		conditions = append(conditions, "rel_path NOT LIKE '%/%'")
+		conditions = append(conditions, "parent_dir = ''")
 	}
 	// The type filter has to be applied here too, or the count promises a page
 	// of photos the query will never return.
@@ -206,7 +235,16 @@ func (s *FileStore) countFiles(ctx context.Context, opts ListOptions) (int, erro
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		fmt.Sprintf("SELECT COUNT(*) FROM indexed_files %s", where), args...).Scan(&n)
-	return n, err
+	if err != nil {
+		return 0, err
+	}
+	countMu.Lock()
+	if len(countCache) >= countCacheSize {
+		clear(countCache)
+	}
+	countCache[key] = countValue{revision, n}
+	countMu.Unlock()
+	return n, nil
 }
 
 // GetByID returns a single file by its ID.
@@ -483,6 +521,48 @@ func (s *FileStore) StatsUnder(ctx context.Context, folderPath string) (FolderSt
 		}
 	}
 	return st, nil
+}
+
+// ChildStats returns the FolderStats of every folder directly inside parent
+// ("" for the root), by folder name, in one pass over parent's subtree. A
+// folder that holds no present files has no entry.
+func (s *FileStore) ChildStats(ctx context.Context, parent string) (map[string]FolderStats, error) {
+	where, args := "status = ?", []any{string(FileStatusPresent)}
+	start := 1
+	if parent != "" && parent != "." {
+		prefix := filepath.ToSlash(parent) + "/"
+		lo, hi := likeutil.PrefixRange(prefix)
+		where += " AND rel_path >= ? AND rel_path < ?"
+		args = append(args, lo, hi)
+		start = utf8.RuneCountInString(prefix) + 1 // substr counts characters
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT substr(rest, 1, instr(rest, '/') - 1), COUNT(*), COALESCE(SUM(size_bytes), 0), MAX(mod_time)
+		FROM (SELECT substr(rel_path, ?) AS rest, size_bytes, mod_time FROM indexed_files WHERE `+where+`)
+		WHERE instr(rest, '/') > 0
+		GROUP BY 1`, append([]any{start}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]FolderStats{}
+	for rows.Next() {
+		var (
+			name   string
+			st     FolderStats
+			latest sql.NullString
+		)
+		if err := rows.Scan(&name, &st.Count, &st.SizeBytes, &latest); err != nil {
+			return nil, err
+		}
+		if latest.Valid {
+			if t, perr := time.Parse(time.RFC3339Nano, latest.String); perr == nil {
+				st.Latest = t
+			}
+		}
+		out[name] = st
+	}
+	return out, rows.Err()
 }
 
 // CountsByType returns the number of present files per media type in a single
@@ -770,7 +850,11 @@ func (s *FileStore) scanFolders(rows *sql.Rows) ([]*Folder, error) {
 
 // --- helpers ---
 
-func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+// timeFormat is RFC 3339 with a fixed number of decimals, so that the stored
+// strings sort in time order.
+const timeFormat = "2006-01-02T15:04:05.000000000Z07:00"
+
+func rfc3339(t time.Time) string { return t.UTC().Format(timeFormat) }
 
 func parseTime(s string, out *time.Time) error {
 	t, err := time.Parse(time.RFC3339Nano, s)

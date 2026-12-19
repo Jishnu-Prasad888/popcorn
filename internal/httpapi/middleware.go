@@ -2,14 +2,17 @@ package httpapi
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/Jishnu-Prasad888/popcorn/internal/auth"
 	"github.com/Jishnu-Prasad888/popcorn/internal/metrics"
 )
 
@@ -41,6 +44,43 @@ func metricsRecording(reg *metrics.Registry, next http.Handler) http.Handler {
 		next.ServeHTTP(rec, r)
 		reg.Observe(r.Method, rec.status, time.Since(start))
 	})
+}
+
+// guardMetrics restricts the metrics endpoint to a direct loopback caller (a
+// scraper on the same machine), the metrics token, or an administrator. A
+// loopback request carrying a forwarding header came through a proxy on behalf
+// of someone else and does not count as local.
+func (s *Server) guardMetrics(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.metrics == nil || directLoopback(r) || s.hasMetricsToken(r) {
+			next(w, r)
+			return
+		}
+		if s.auth == nil {
+			writeError(w, s.logger, requestIDOrEmpty(r), http.StatusUnauthorized, CodeUnauthorized,
+				"Authentication required.")
+			return
+		}
+		s.withAuth(allowAdmin, func(w http.ResponseWriter, r *http.Request, _ *auth.User) {
+			next(w, r)
+		})(w, r)
+	}
+}
+
+func (s *Server) hasMetricsToken(r *http.Request) bool {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && s.metricsToken != "" &&
+		subtle.ConstantTimeCompare([]byte(token), []byte(s.metricsToken)) == 1
+}
+
+func directLoopback(r *http.Request) bool {
+	for _, h := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP"} {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	addr, err := netip.ParseAddrPort(r.RemoteAddr)
+	return err == nil && addr.Addr().Unmap().IsLoopback()
 }
 
 // requestID ensures every request has a request ID, preferring a

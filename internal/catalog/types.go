@@ -255,6 +255,8 @@ type Filter struct {
 	Category   string // tv, anime, web (shows)
 	Studio     string
 	Unmatched  bool
+	// IDs narrows to these items when not nil (empty matches nothing).
+	IDs []string
 }
 
 // Resolution labels a frame height.

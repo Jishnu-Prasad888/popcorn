@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -32,6 +32,7 @@ import {
   formatTimecode,
   getPlayInfo,
   getPlaylist,
+  hlsStatus,
   keyframeAt,
   landscapeOf,
   playPath,
@@ -48,10 +49,12 @@ import type {
   SubtitleStyle,
   SubtitleTrack,
 } from '../api/media';
+import { ApiError } from '../api/client';
 import { audioLabel, codecName } from '../lib/mediaFormat';
-import { activeCues, clientCaps, parseVTT, sessionId } from '../lib/playback';
+import { activeCues, clientCaps, nativeHLS, parseVTT, sessionId } from '../lib/playback';
 import type { Cue } from '../lib/playback';
 import { updatePlayback } from '../lib/preferences';
+import { ARROW_DIRECTIONS, nextInDirection } from '../lib/spatialFocus';
 import './PlayerPage.css';
 
 const QUALITIES: [string, string][] = [
@@ -64,6 +67,12 @@ const QUALITIES: [string, string][] = [
 ];
 const NO_CUES: Cue[] = [];
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const FOCUSABLE = 'button:not(:disabled), input, select, a[href]:not(.visually-hidden)';
+const DOUBLE_TAP_MS = 300;
+const STREAM_STOPPED = 'The stream stopped unexpectedly. The file may have gone offline.';
+/** Waits before an HLS stream that broke is started again (a network drop). */
+const HLS_RETRY_MS = [1000, 4000, 10000];
+const isHLS = (url: string) => url.includes('/hls.m3u8');
 
 type Panel =
   null | 'menu' | 'audio' | 'subtitles' | 'quality' | 'speed' | 'style' | 'sync' | 'info' | 'keys';
@@ -216,6 +225,10 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queue, entryParam]);
 
+  // A pending restart of the stream: a settling seek, or an HLS retry.
+  const restartTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(restartTimer.current), []);
+
   // ---------- choose the stream ----------
   const subTrack = info?.subtitles.find((s) => s.id === subtitle);
   const burn = subTrack?.image_based ? subTrack.type_index : -1;
@@ -242,47 +255,80 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
       setTime(at);
       setBaseUrl(url);
       startAt.current = at - zero > 0.25 ? at - zero : 0;
-      setSrc(`${url}&start=${at.toFixed(3)}&session=${session}`);
+      // n makes every HLS load a new URL: the server ignores late reloads of a
+      // playlist it has already replaced.
+      const n = isHLS(url) ? `&n=${seq}` : '';
+      setSrc(`${url}&start=${at.toFixed(3)}&session=${session}${n}`);
     },
     [lib, activeFile, session],
+  );
+
+  const streamParams = useCallback(() => {
+    const caps = clientCaps();
+    // The session lets the server ignore this player's own stream when it
+    // checks that it has room for another.
+    const p: Record<string, string | number> = {
+      audio,
+      vc: caps.vc,
+      ac: caps.ac,
+      ct: caps.ct,
+      session,
+    };
+    if (quality !== 'original') p.quality = quality;
+    if (burn >= 0) p.burn = burn;
+    if (audioDelay) p.adelay = audioDelay;
+    if (prefs?.max_bitrate) p.bitrate = prefs.max_bitrate;
+    if (prefs?.passthrough?.length) p.pt = prefs.passthrough.join(',');
+    return p;
+  }, [audio, session, quality, burn, audioDelay, prefs]);
+
+  // HLS where the browser plays it itself; the progressive stream otherwise,
+  // and from then on if HLS fails.
+  const hlsFailed = useRef(false);
+  const hlsLoaded = useRef(false);
+  const hlsRetry = useRef({ count: 0, at: 0 });
+  const streamURL = useCallback(
+    (d: { url: string; hls_url?: string }) =>
+      (!hlsFailed.current && d.hls_url && nativeHLS() && d.hls_url) || d.url,
+    [],
   );
 
   const loadStream = useCallback(
     async (at: number) => {
       if (!info || audio < 0) return;
-      const caps = clientCaps();
-      const p: Record<string, string | number> = { audio, vc: caps.vc, ac: caps.ac, ct: caps.ct };
-      if (quality !== 'original') p.quality = quality;
-      if (burn >= 0) p.burn = burn;
-      if (audioDelay) p.adelay = audioDelay;
-      if (prefs?.max_bitrate) p.bitrate = prefs.max_bitrate;
-      if (prefs?.passthrough?.length) p.pt = prefs.passthrough.join(',');
+      window.clearTimeout(restartTimer.current);
       try {
-        const d = await decide(lib, fileId || info.file_id, p);
+        const d = await decide(lib, fileId || info.file_id, streamParams());
         setDecision(d.decision);
         setMethod(d.decision.method);
         if (d.decision.method === 'direct') {
+          // An HLS stream left behind would keep converting until it idled out.
+          if (isHLS(baseUrl)) void stopStream(session).catch(() => undefined);
           setOffset(0);
           setBaseUrl(d.url);
           setSrc(d.url);
           startAt.current = at;
         } else {
-          await restartAt(d.url, at, d.decision.video_copy);
+          await restartAt(streamURL(d), at, d.decision.video_copy);
         }
       } catch (err) {
         setError(errorMessage(err));
       }
     },
-    [info, audio, quality, burn, audioDelay, prefs, lib, fileId, restartAt],
+    [info, audio, streamParams, lib, fileId, restartAt, baseUrl, session, streamURL],
   );
 
   // Where a seek is heading until the video gets there. Until then the old
   // stream's clock is stale, so position and the time display use this.
   const pendingSeek = useRef<number | null>(null);
-  const position = useCallback(
-    () => pendingSeek.current ?? offset + (videoRef.current?.currentTime ?? 0),
-    [offset],
-  );
+  // The last position the video showed. React detaches the element before the
+  // closing progress report, which must not fall back to the stream's start.
+  const lastPosition = useRef(0);
+  const position = useCallback(() => {
+    if (pendingSeek.current !== null) return pendingSeek.current;
+    const v = videoRef.current;
+    return v ? offset + v.currentTime : lastPosition.current;
+  }, [offset]);
 
   // (Re)start when the stream inputs change, keeping the position.
   const streamKey = `${fileId}|${audio}|${quality}|${burn}|${audioDelay}`;
@@ -299,7 +345,10 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
   const onLoaded = () => {
     const v = videoRef.current;
     if (!v) return;
-    if (startAt.current > 0) {
+    const hls = isHLS(src);
+    if (hls) hlsLoaded.current = true;
+    // A growing playlist may otherwise open at its end, so say where even for 0.
+    if (hls || startAt.current > 0) {
       v.currentTime = startAt.current;
       startAt.current = 0;
     } else {
@@ -327,14 +376,15 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
   const shownCues = useMemo(() => activeCues(cues, time - subDelay / 1000), [cues, time, subDelay]);
 
   // ---------- seeking ----------
-  const restartTimer = useRef(0);
-  useEffect(() => () => window.clearTimeout(restartTimer.current), []);
+  // Where a stream that stopped short was last picked up again.
+  const resumedAt = useRef(-1);
   const seek = useCallback(
     (to: number) => {
       const v = videoRef.current;
       if (!v) return;
       const t = Math.max(0, Math.min(duration > 0 ? duration - 1 : to, to));
       pendingSeek.current = t;
+      resumedAt.current = -1;
       setTime(t);
       window.clearTimeout(restartTimer.current);
       if (method === 'direct') {
@@ -352,14 +402,28 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
         v.currentTime = rel;
         return;
       }
+      const restart = () => void restartAt(baseUrl, t, decision?.video_copy ?? false);
+      // HLS keeps what it has made, so most seeks need no restart. The server
+      // says what is still there: old segments go when the disk limit is hit.
+      let listed = false;
+      for (let i = 0; i < (isHLS(src) ? v.seekable.length : 0); i++) {
+        if (rel >= v.seekable.start(i) && rel <= v.seekable.end(i) - 0.5) listed = true;
+      }
       // Restarting the stream is costly: held or repeated arrow keys and a
       // dragged bar settle first, then one restart goes to where they ended.
-      restartTimer.current = window.setTimeout(
-        () => void restartAt(baseUrl, t, decision?.video_copy ?? false),
-        350,
-      );
+      restartTimer.current = window.setTimeout(() => {
+        if (!listed) {
+          restart();
+          return;
+        }
+        hlsStatus(lib, activeFile, session).then((st) => {
+          if (pendingSeek.current !== t) return;
+          if (rel >= st.from) v.currentTime = rel;
+          else restart();
+        }, restart);
+      }, 350);
     },
-    [duration, method, offset, baseUrl, decision, restartAt],
+    [duration, method, offset, baseUrl, decision, restartAt, src, lib, activeFile, session],
   );
 
   const skip = useCallback((d: number) => seek(position() + d), [seek, position]);
@@ -502,15 +566,109 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
     const v = videoRef.current;
     if (!v) return;
     if (pendingSeek.current !== null) return;
+    lastPosition.current = offset + v.currentTime;
     setTime(offset + v.currentTime);
     if (v.buffered.length) setBuffered(offset + v.buffered.end(v.buffered.length - 1));
     if (Date.now() - lastReport.current > 10000 && !v.paused) report();
   };
 
   const onEnded = () => {
+    // A converted stream that dies or is stopped ends like one that finished.
+    // Well short of the file's length it is not watched: carry on from there.
+    const length = file?.duration_secs ?? 0;
+    const at = position();
+    if (method !== 'direct' && length > 0 && length - at > Math.min(30, length * 0.1)) {
+      report();
+      // Stopping again without having got further is not worth another go.
+      if (at <= resumedAt.current + 5 || src.includes(`start=${at.toFixed(3)}&`)) {
+        setError(STREAM_STOPPED);
+        return;
+      }
+      resumedAt.current = at;
+      void restartAt(baseUrl, at, decision?.video_copy ?? false);
+      return;
+    }
     report(true);
     if (next && prefs?.autoplay_next !== false) goNext();
     else setPlaying(false);
+  };
+
+  // An HLS stream broke (the network dropped, or the server ended it while
+  // paused): start it again where it was, waiting longer each time it gets
+  // nowhere, and go over to the progressive stream if HLS cannot be played.
+  const recoverHLS = (at: number) => {
+    const retry = hlsRetry.current;
+    if (at > retry.at + 5) retry.count = 0;
+    const wait = hlsLoaded.current ? HLS_RETRY_MS[retry.count] : undefined;
+    if (wait === undefined) hlsFailed.current = true;
+    else {
+      retry.count++;
+      retry.at = at;
+    }
+    const url = wait === undefined ? baseUrl.replace('/hls.m3u8?', '/stream?') : baseUrl;
+    pendingSeek.current = at;
+    window.clearTimeout(restartTimer.current);
+    restartTimer.current = window.setTimeout(
+      () => void restartAt(url, at, decision?.video_copy ?? false),
+      wait ?? 0,
+    );
+  };
+
+  // Players do not all report a stream that went away while paused.
+  const checkHLS = () => {
+    if (!isHLS(src) || !hlsLoaded.current) return;
+    hlsStatus(lib, activeFile, session).catch((err: unknown) => {
+      if (err instanceof ApiError && err.status === 404) recoverHLS(position());
+    });
+  };
+
+  // The browser gave up on the stream. Try the next, costlier way to play it:
+  // the original, then a remux, then a transcode.
+  const onError = () => {
+    if (!info?.ffmpeg) {
+      setError(
+        method === 'direct'
+          ? 'This browser cannot play this file, and ffmpeg is not installed on the server to convert it.'
+          : STREAM_STOPPED,
+      );
+      return;
+    }
+    const current = videoRef.current?.currentTime || startAt.current;
+    const at = pendingSeek.current ?? (current ? offset + current : lastPosition.current || offset);
+    if (isHLS(src)) {
+      recoverHLS(at);
+      return;
+    }
+    const key = lastStreamKey.current;
+    void (async () => {
+      let d;
+      try {
+        d = await decide(lib, activeFile, {
+          ...streamParams(),
+          method: method === 'direct' ? 'remux' : 'transcode',
+        });
+      } catch (err) {
+        // Among others: the server is already converting all it can.
+        setError(errorMessage(err));
+        return;
+      }
+      if (key !== lastStreamKey.current) return;
+      if (method === 'transcode') {
+        setError(STREAM_STOPPED);
+        return;
+      }
+      setDecision({
+        ...d.decision,
+        reasons: [
+          ...d.decision.reasons,
+          method === 'direct'
+            ? 'the browser could not open the original file'
+            : 'the browser could not play the remuxed stream',
+        ],
+      });
+      setMethod(d.decision.method === 'direct' ? 'remux' : d.decision.method);
+      await restartAt(streamURL(d), at, d.decision.video_copy);
+    })();
   };
 
   // ---------- controls ----------
@@ -552,7 +710,13 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
     const el = stageRef.current;
     if (!el) return;
     if (document.fullscreenElement) void document.exitFullscreen();
-    else void el.requestFullscreen?.().catch(() => undefined);
+    else if (el.requestFullscreen) void el.requestFullscreen().catch(() => undefined);
+    else {
+      // iPhone Safari only makes the video itself full screen.
+      (
+        videoRef.current as { webkitEnterFullscreen?: () => void } | null
+      )?.webkitEnterFullscreen?.();
+    }
   }, []);
 
   useEffect(() => {
@@ -607,16 +771,94 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
     flash(`Audio: ${audioLabel(n)}`);
   }, [file, audio]);
 
-  // ---------- keyboard ----------
+  // ---------- touch ----------
+  // A tap on hidden controls only shows them; a double tap on either side
+  // skips. A mouse click still plays or pauses at once.
+  const touched = useRef(false);
+  const shownAtTap = useRef(false);
+  const lastTap = useRef({ at: 0, side: 0 });
+  const tapTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(tapTimer.current), []);
+  const onTap = (x: number, box: DOMRect) => {
+    const f = box.width ? (x - box.left) / box.width : 0.5;
+    const side = f < 1 / 3 ? -1 : f > 2 / 3 ? 1 : 0;
+    const now = Date.now();
+    const double =
+      side !== 0 && side === lastTap.current.side && now - lastTap.current.at < DOUBLE_TAP_MS;
+    lastTap.current = { at: now, side };
+    window.clearTimeout(tapTimer.current);
+    if (double) {
+      const secs = side < 0 ? (prefs?.skip_backward ?? 10) : (prefs?.skip_forward ?? 30);
+      skip(side * secs);
+      flash(`${side < 0 ? '−' : '+'}${secs} s`);
+      wake();
+    } else if (!shownAtTap.current) wake();
+    else if (side === 0) togglePlay();
+    // At the sides this may be the first half of a double tap.
+    else tapTimer.current = window.setTimeout(togglePlay, DOUBLE_TAP_MS);
+  };
+
+  // ---------- keyboard and TV remotes ----------
+  // Set while the controls are being driven by keys (Tab, or OK on a remote),
+  // when the arrows move between them. After a click they keep seeking.
+  const keyFocus = useRef(false);
+  const panelWas = useRef<Panel>(null);
+  useEffect(() => {
+    const was = panelWas.current;
+    panelWas.current = panel;
+    const stage = stageRef.current;
+    if (!keyFocus.current || !stage || was === panel) return;
+    const el = panel
+      ? (stage.querySelector<HTMLElement>('.player-panel-body [aria-checked="true"]') ??
+        stage.querySelector<HTMLElement>(`.player-panel-body :is(${FOCUSABLE})`))
+      : stage.querySelector<HTMLElement>('[aria-label="Playback settings"]');
+    el?.focus();
+  }, [panel]);
+
   const onKey = useCallback(
     (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       // Text fields keep their keys; the seek and volume sliders don't, so
       // the arrows still skip after clicking the bar (and don't nudge it 1 s).
       const slider = t instanceof HTMLInputElement && t.type === 'range';
-      if (/^(SELECT|TEXTAREA)$/.test(t.tagName) || (t.tagName === 'INPUT' && !slider)) return;
-      const step = e.shiftKey ? 30 : 10;
       const k = e.key;
+      const stage = stageRef.current;
+      const onControl = Boolean(stage?.contains(t)) && t.matches(FOCUSABLE);
+      const dir = ARROW_DIRECTIONS[k];
+      if (k === 'Tab') {
+        keyFocus.current = true;
+        wake();
+        return;
+      }
+      if (keyFocus.current && onControl && dir) {
+        const sideways = dir === 'left' || dir === 'right';
+        // Sideways stays with a list or a slider; on the seek bar it skips.
+        const own = sideways && (slider || t.tagName === 'SELECT');
+        if (!own) {
+          e.preventDefault();
+          wake();
+          const scope = (panel && stage?.querySelector('.player-panel')) || stage!;
+          nextInDirection(t, scope.querySelectorAll<HTMLElement>(FOCUSABLE), dir)?.focus();
+          return;
+        }
+        if (t.getAttribute('aria-label') !== 'Seek') return;
+      }
+      // Sliders in the settings panel keep their own keys.
+      if (slider && t.closest('.player-panel') && (dir || k === 'Home' || k === 'End')) return;
+      if (/^(SELECT|TEXTAREA)$/.test(t.tagName) || (t.tagName === 'INPUT' && !slider)) return;
+      // A focused button does its own thing on OK.
+      if (onControl && !slider && (k === 'Enter' || (k === ' ' && keyFocus.current))) {
+        wake();
+        return;
+      }
+      if (k === 'Enter' && !onControl) {
+        keyFocus.current = true;
+        e.preventDefault();
+        wake();
+        stage?.querySelector<HTMLElement>('.player-skip, .player-icon-big')?.focus();
+        return;
+      }
+      const step = e.shiftKey ? 30 : 10;
       let handled = true;
       if (k === ' ' || k === 'k') togglePlay();
       else if (k === 'ArrowLeft' || k === 'j')
@@ -724,7 +966,9 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
       data-idle={!showControls}
       onMouseMove={wake}
       onTouchStart={wake}
-      onKeyDown={(e: ReactKeyboardEvent) => e.stopPropagation()}
+      onPointerDown={() => {
+        keyFocus.current = false;
+      }}
       style={style ? styleFor(style) : undefined}
     >
       {src && (
@@ -737,8 +981,14 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
           poster={item ? (landscapeOf(item) ?? undefined) : undefined}
           onLoadedMetadata={onLoaded}
           onTimeUpdate={onTime}
-          onPlay={() => setPlaying(true)}
-          onPause={() => setPlaying(false)}
+          onPlay={() => {
+            setPlaying(true);
+            checkHLS();
+          }}
+          onPause={() => {
+            setPlaying(false);
+            report();
+          }}
           onWaiting={() => setWaiting(true)}
           onPlaying={() => setWaiting(false)}
           onCanPlay={() => setWaiting(false)}
@@ -746,38 +996,19 @@ function Player({ lib, type, id }: { lib: string; type: string; id: string }) {
             pendingSeek.current = null;
           }}
           onEnded={onEnded}
-          onError={() => {
-            const v = videoRef.current;
-            if (method === 'direct' && info?.ffmpeg) {
-              // The browser refused the original file: convert it instead.
-              const at = v?.currentTime ?? startAt.current;
-              void (async () => {
-                const caps = clientCaps();
-                const d = await decide(lib, fileId, {
-                  audio,
-                  vc: caps.vc,
-                  ac: caps.ac,
-                  ct: caps.ct,
-                  method: 'remux',
-                }).catch(() => null);
-                if (!d) return;
-                setDecision({
-                  ...d.decision,
-                  reasons: [...d.decision.reasons, 'the browser could not open the original file'],
-                });
-                setMethod(d.decision.method === 'direct' ? 'remux' : d.decision.method);
-                await restartAt(d.url, at, d.decision.video_copy);
-              })();
-            } else {
-              setError(
-                method === 'direct'
-                  ? 'This browser cannot play this file, and ffmpeg is not installed on the server to convert it.'
-                  : 'The stream stopped unexpectedly. The file may have gone offline.',
-              );
-            }
+          onError={onError}
+          onPointerDown={(e) => {
+            touched.current = e.pointerType === 'touch';
+            // Before the touch itself wakes the controls.
+            shownAtTap.current = showControls;
           }}
-          onClick={togglePlay}
-          onDoubleClick={toggleFullscreen}
+          onClick={(e) => {
+            if (touched.current) onTap(e.clientX, e.currentTarget.getBoundingClientRect());
+            else togglePlay();
+          }}
+          onDoubleClick={() => {
+            if (!touched.current) toggleFullscreen();
+          }}
         />
       )}
 
@@ -1306,6 +1537,7 @@ const KEYS: [string, string][] = [
   ['P', 'Picture in picture'],
   ['I', 'Stream info'],
   ['0–9', 'Jump to 0–90%'],
+  ['Enter / OK', 'Move between the controls with the arrows'],
   ['Esc', 'Close menu or leave'],
 ];
 

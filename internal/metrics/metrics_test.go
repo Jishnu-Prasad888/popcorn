@@ -118,3 +118,14 @@ func TestConcurrentObserve(t *testing.T) {
 		t.Errorf("expected exactly 4000 requests recorded, got: %s", out)
 	}
 }
+
+func TestUnknownMethodsShareOneSeries(t *testing.T) {
+	r := New()
+	r.Observe("BREW", 405, time.Millisecond)
+	r.Observe("STEEP", 405, time.Millisecond)
+	out := string(r.Render())
+	if !strings.Contains(out, `popcorn_http_requests_total{method="OTHER",status="405"} 2`) ||
+		strings.Contains(out, "BREW") {
+		t.Errorf("unknown methods must be grouped: %s", out)
+	}
+}

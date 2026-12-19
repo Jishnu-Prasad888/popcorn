@@ -186,7 +186,10 @@ func TestMetricsEndpointRecordsAndRenders(t *testing.T) {
 		}
 	}
 
-	rec := doJSON(t, handler, http.MethodGet, "/api/v1/metrics")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/metrics", nil)
+	req.RemoteAddr = "127.0.0.1:50000" // a scraper on the same machine
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("metrics status = %d, want 200", rec.Code)
 	}

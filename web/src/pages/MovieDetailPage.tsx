@@ -13,7 +13,7 @@ import { formatDateTime } from '../lib/dates';
 
 export default function MovieDetailPage() {
   const { lib = '', id = '' } = useParams();
-  const res = useResource(() => getMovie(lib, id), [lib, id]);
+  const res = useResource(() => getMovie(lib, id), [lib, id], true, 'movie');
   const [fileId, setFileId] = useState('');
 
   if (res.loading && !res.data)

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Jishnu-Prasad888/popcorn/internal/diskspace"
 	"github.com/Jishnu-Prasad888/popcorn/internal/library"
 	"github.com/Jishnu-Prasad888/popcorn/internal/librarydb"
 	"github.com/Jishnu-Prasad888/popcorn/internal/sanitize"
@@ -307,6 +308,16 @@ func (m *Manager) begin(ctx context.Context, reason string) (*pendingRun, error)
 func (m *Manager) complete(ctx context.Context, r *pendingRun) (*Record, error) {
 	d, tgt, rec, folder := r.d, r.tgt, r.rec, r.folder
 	now := rec.StartedAt
+	// A failed run's folder is unusable and would otherwise hold its space for
+	// good: retention only ever prunes completed backups.
+	defer func() {
+		if rec.Status != StatusFailed {
+			return
+		}
+		if err := tgt.RemoveAll(folder); err != nil {
+			m.logger.Warn("remove failed backup folder", "backup_id", rec.ID, "dir", rec.Destination, "error", err)
+		}
+	}()
 	if err := tgt.MkdirAll(folder); err != nil {
 		m.fail(ctx, rec, fmt.Errorf("create backup folder: %w", err))
 		return rec, nil
@@ -433,24 +444,20 @@ type writer struct {
 	noLink    bool  // the target refused a hard link once; stop trying
 }
 
-// snapshotServerDB copies the server popcorn.db into the backup after forcing a
-// WAL checkpoint so the file is self-contained.
+// snapshotServerDB puts a consistent copy of the server popcorn.db into the
+// backup.
 func (m *Manager) snapshotServerDB(ctx context.Context, w *writer) (Entry, error) {
 	if m.server == "" {
 		return Entry{}, errors.New("no server database path configured")
 	}
-	if _, err := m.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	if _, err := os.Stat(m.server); err != nil {
 		return Entry{}, err
 	}
-	e, err := w.put(m.server, path.Join("server", "popcorn.db"), true)
-	if err != nil {
-		return Entry{}, err
-	}
-	e.Original = m.server
-	return e, nil
+	return m.snapshotDB(ctx, w, m.db, m.server, path.Join("server", "popcorn.db"))
 }
 
-// snapshotLibraryDB checkpoints a library's metadata db and copies it.
+// snapshotLibraryDB puts a consistent copy of a library's metadata db into the
+// backup. The error wraps fs.ErrNotExist when the library has none.
 func (m *Manager) snapshotLibraryDB(ctx context.Context, w *writer, libID, popcornDir string) (Entry, error) {
 	dbPath := filepath.Join(popcornDir, "library.db")
 	if _, err := os.Stat(dbPath); err != nil {
@@ -460,9 +467,50 @@ func (m *Manager) snapshotLibraryDB(ctx context.Context, w *writer, libID, popco
 	if err != nil {
 		return Entry{}, err
 	}
-	_, _ = db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
-	_ = db.Close()
-	return w.put(dbPath, path.Join("libraries", libID, "library.db"), true)
+	defer func() { _ = db.Close() }()
+	return m.snapshotDB(ctx, w, db, dbPath, path.Join("libraries", libID, "library.db"))
+}
+
+// snapshotDB copies a live SQLite database with VACUUM INTO, which reads one
+// consistent state including what is still in the write-ahead log. Copying the
+// file itself could catch it mid-write. The copy is checked before it is
+// stored, and staged beside the server database rather than in /tmp.
+func (m *Manager) snapshotDB(ctx context.Context, w *writer, db *sql.DB, original, logical string) (Entry, error) {
+	dir, err := os.MkdirTemp(filepath.Dir(m.server), ".snapshot-*")
+	if err != nil {
+		return Entry{}, fmt.Errorf("create snapshot directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	snap := filepath.Join(dir, "snapshot.db")
+	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", snap); err != nil {
+		return Entry{}, fmt.Errorf("snapshot database: %w", err)
+	}
+	if err := checkIntegrity(ctx, snap); err != nil {
+		return Entry{}, err
+	}
+	e, err := w.put(snap, logical, true)
+	if err != nil {
+		return Entry{}, err
+	}
+	e.Original = original
+	return e, nil
+}
+
+// checkIntegrity runs SQLite's integrity check over the database at path.
+func checkIntegrity(ctx context.Context, path string) error {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	var result string
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil {
+		return fmt.Errorf("integrity check: %w", err)
+	}
+	if result != "ok" {
+		return fmt.Errorf("integrity check failed: %s", result)
+	}
+	return nil
 }
 
 // backupLibrary copies one library's .popcorn metadata and its media files.
@@ -471,9 +519,14 @@ func (m *Manager) backupLibrary(ctx context.Context, w *writer, lib library.Libr
 	lb := LibraryBackup{ID: lib.ID, Name: lib.Name, Root: lib.Root}
 
 	dbEntry, err := m.snapshotLibraryDB(ctx, w, lib.ID, popcornDir)
-	if err != nil {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		m.logger.Warn("library db backup skipped", "library_id", lib.ID, "error", err)
-	} else {
+	case err != nil:
+		// A database that is there but cannot be copied intact fails the run:
+		// a "completed" backup without it would be discovered at restore time.
+		return lb, fmt.Errorf("library database: %w", err)
+	default:
 		lb.DB = &dbEntry
 	}
 
@@ -589,7 +642,24 @@ func (w *writer) reuse(srcPath, logical string, fi fs.FileInfo, pe Entry) (Entry
 
 // put streams src into the backup through the payload codec.
 func (w *writer) put(srcPath, logical string, compress bool) (Entry, error) {
-	e, err := copyFileEntry(w.tgt, srcPath, path.Join(w.folder, logical), logical, compress, w.encrypted, w.key)
+	if lt, ok := w.tgt.(*localTarget); ok {
+		var need int64
+		if !compress { // a compressed size is not known in advance
+			if fi, err := os.Stat(srcPath); err == nil {
+				need = fi.Size()
+			}
+		}
+		if err := diskspace.Check(lt.root, need); err != nil {
+			return Entry{}, err
+		}
+	}
+	// Stage on the backup drive when it is local, else beside the server
+	// database.
+	stage := filepath.Dir(w.m.server)
+	if lt, ok := w.tgt.(*localTarget); ok {
+		stage = lt.root
+	}
+	e, err := copyFileEntry(stage, w.tgt, srcPath, path.Join(w.folder, logical), logical, compress, w.encrypted, w.key)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -813,6 +883,12 @@ func (m *Manager) Restore(ctx context.Context, id, dest string) (*Record, error)
 	if dest == "" {
 		return nil, errors.New("restore destination required")
 	}
+	if err := m.checkRestoreDest(ctx, dest); err != nil {
+		return nil, err
+	}
+	// Once started, a restore runs to the end even if the browser tab that
+	// asked for it is closed.
+	ctx = context.WithoutCancel(ctx)
 	tgt, folder, err := m.openRecord(ctx, rec)
 	if err != nil {
 		return nil, err
@@ -1034,7 +1110,7 @@ func newID() string {
 
 // copyFileEntry streams a local file into dstPath on the target through the
 // payload codec.
-func copyFileEntry(tgt Target, srcPath, dstPath, logical string, compress, encrypted bool, key []byte) (Entry, error) {
+func copyFileEntry(stage string, tgt Target, srcPath, dstPath, logical string, compress, encrypted bool, key []byte) (Entry, error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return Entry{}, err
@@ -1044,7 +1120,7 @@ func copyFileEntry(tgt Target, srcPath, dstPath, logical string, compress, encry
 	if err != nil {
 		return Entry{}, err
 	}
-	sink, err := newPayloadSink(compress, encrypted, key)
+	sink, err := newPayloadSinkIn(stage, compress, encrypted, key)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -1096,6 +1172,9 @@ func restoreEntry(tgt Target, folder, destBase string, e Entry, key []byte) erro
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
+	if err := diskspace.Check(filepath.Dir(dst), e.Size); err != nil {
+		return err
+	}
 	src, err := tgt.Open(entryPath(folder, Entry{Logical: rel, Ref: e.Ref}))
 	if err != nil {
 		return err
@@ -1105,10 +1184,13 @@ func restoreEntry(tgt Target, folder, destBase string, e Entry, key []byte) erro
 	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// Written beside the target and renamed over it, so a failed restore
+	// leaves neither a partial file nor a truncated earlier one.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".popcorn-restore-*")
 	if err != nil {
 		return err
 	}
+	defer func() { _ = os.Remove(out.Name()) }() // no-op once renamed
 	if _, err := io.Copy(out, pr); err != nil {
 		_ = out.Close()
 		return err
@@ -1118,6 +1200,9 @@ func restoreEntry(tgt Target, folder, destBase string, e Entry, key []byte) erro
 		return err
 	}
 	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(out.Name(), dst); err != nil {
 		return err
 	}
 	return os.Chtimes(dst, e.MTime, e.MTime)

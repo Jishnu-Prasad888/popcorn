@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -249,5 +250,30 @@ func TestServesGzipWhenAccepted(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotModified {
 		t.Fatalf("revalidation status = %d, want 304", rec.Code)
+	}
+}
+
+func TestMissingAssetIsNotFound(t *testing.T) {
+	h := newTestSPA(t)
+	rec := get(t, h, "/assets/index-gone.js")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); strings.Contains(got, "immutable") {
+		t.Errorf("a 404 must not be cached for good: %q", got)
+	}
+}
+
+// The committed placeholder once became a real build, so a fresh `go build`
+// served a page whose bundles were not in the binary.
+func TestEmbeddedIndexOnlyNamesEmbeddedAssets(t *testing.T) {
+	index, err := embedded.ReadFile("dist/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range regexp.MustCompile(`(?:src|href)="/(assets/[^"]+)"`).FindAllStringSubmatch(string(index), -1) {
+		if _, err := embedded.ReadFile("dist/" + m[1]); err != nil {
+			t.Errorf("index.html names %s, which is not embedded", m[1])
+		}
 	}
 }

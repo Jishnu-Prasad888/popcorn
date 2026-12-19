@@ -409,6 +409,24 @@ setup_systemd() {
   fi
 }
 
+# go_memlimit: the Go heap target for the service, a quarter of RAM between
+# 256 MiB and 1 GiB. It is a soft limit; ffmpeg needs the rest.
+go_memlimit() {
+  local mib
+  mib="$(awk '/^MemTotal:/ { print int($2 / 4096) }' /proc/meminfo 2>/dev/null || true)"
+  [ -n "$mib" ] || mib=512
+  [ "$mib" -ge 256 ] || mib=256
+  [ "$mib" -le 1024 ] || mib=1024
+  printf '%sMiB' "$mib"
+}
+
+# memory_limits: the [Service] settings that keep a runaway conversion from
+# taking the whole machine down. OOMPolicy=continue means losing an ffmpeg to
+# the limit does not stop the server with it.
+memory_limits() {
+  printf 'Environment=GOMEMLIMIT=%s\nMemoryMax=75%%\nOOMPolicy=continue' "$(go_memlimit)"
+}
+
 systemd_system() {
   local unit=/etc/systemd/system/popcorn.service env=/etc/popcorn/popcorn.env
   local run_user extra=""
@@ -450,6 +468,7 @@ ExecStart=$BIN
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
+$(memory_limits)
 $extra
 
 [Install]
@@ -498,6 +517,7 @@ EnvironmentFile=-$env
 ExecStart=$BIN
 Restart=on-failure
 RestartSec=5
+$(memory_limits)
 
 [Install]
 WantedBy=default.target

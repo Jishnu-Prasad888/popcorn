@@ -6,8 +6,22 @@ import { defineConfig } from 'vite';
 // so the frontend uses same-origin /api/v1 URLs in every environment.
 const apiTarget = process.env.POPCORN_API_TARGET ?? 'http://127.0.0.1:8045';
 
+/**
+ * The fonts ship as woff2 and woff. Every browser that can run this app reads
+ * woff2, so the woff copies would only make the binary bigger.
+ */
+const woff2Only = {
+  postcssPlugin: 'woff2-only',
+  Declaration: {
+    src(decl: { value: string }) {
+      decl.value = decl.value.replace(/,\s*url\([^)]*\.woff\)\s*format\((['"])woff\1\)/g, '');
+    },
+  },
+};
+
 export default defineConfig({
   plugins: [react()],
+  css: { postcss: { plugins: [woff2Only] } },
   server: {
     host: '0.0.0.0',
     port: 5173,

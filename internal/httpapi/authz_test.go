@@ -26,6 +26,12 @@ import (
 // and a logged-in non-admin viewer client (no grants created yet).
 func newAuthzTestServer(t *testing.T) (http.Handler, *testClient, *testClient, string) {
 	t.Helper()
+	return newAuthzTestServerWith(t, nil)
+}
+
+// newAuthzTestServerWith lets a test add to the server's dependencies.
+func newAuthzTestServerWith(t *testing.T, add func(*Dependencies)) (http.Handler, *testClient, *testClient, string) {
+	t.Helper()
 
 	tmpDir := t.TempDir()
 	pool, err := db.Open(filepath.Join(tmpDir, "test.db"))
@@ -52,13 +58,17 @@ func newAuthzTestServer(t *testing.T) (http.Handler, *testClient, *testClient, s
 		t.Fatalf("register library: %v", err)
 	}
 
-	handler := New(Dependencies{
+	deps := Dependencies{
 		Logger:    logger,
 		DB:        pool,
 		Auth:      authSvc,
 		Authz:     authzSvc,
 		Libraries: libManager,
-	}).Handler()
+	}
+	if add != nil {
+		add(&deps)
+	}
+	handler := New(deps).Handler()
 
 	admin := &testClient{handler: handler}
 	admin.roundTrip(t, http.MethodPost, "/api/v1/auth/bootstrap",
@@ -89,14 +99,14 @@ func rawUpload(t *testing.T, c *testClient, libID, path string) *httptest.Respon
 	t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("path", path); err != nil {
+		t.Fatal(err)
+	}
 	fw, err := mw.CreateFormFile("file", filepath.Base(path))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fw.Write([]byte("hello popcorn")); err != nil {
-		t.Fatal(err)
-	}
-	if err := mw.WriteField("path", path); err != nil {
 		t.Fatal(err)
 	}
 	if err := mw.Close(); err != nil {

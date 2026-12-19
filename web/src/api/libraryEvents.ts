@@ -50,3 +50,15 @@ export function useLibrariesChangeTick(libraryIds: readonly string[]): number {
   }, [key]);
   return tick;
 }
+
+/** A counter that ticks when any library changes, while `enabled`. */
+export function useAnyLibraryChangeTick(enabled: boolean): number {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    const onChange = () => setTick((n) => n + 1);
+    window.addEventListener(EVENT, onChange);
+    return () => window.removeEventListener(EVENT, onChange);
+  }, [enabled]);
+  return tick;
+}

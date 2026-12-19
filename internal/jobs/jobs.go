@@ -98,8 +98,16 @@ func NewQueue(db *sql.DB, logger *slog.Logger) *Queue {
 // RawDB returns the underlying *sql.DB. Intended for tests only.
 func (q *Queue) RawDB() *sql.DB { return q.db }
 
+// PriorityLow queues a job behind every job of the default priority.
+const PriorityLow = -1
+
 // Enqueue inserts a new job in the queued state. Returns the new job ID.
 func (q *Queue) Enqueue(ctx context.Context, kind string, payload map[string]any) (string, error) {
+	return q.EnqueuePriority(ctx, kind, payload, 0)
+}
+
+// EnqueuePriority is Enqueue with a priority; higher runs first.
+func (q *Queue) EnqueuePriority(ctx context.Context, kind string, payload map[string]any, priority int) (string, error) {
 	if payload == nil {
 		payload = map[string]any{}
 	}
@@ -112,8 +120,8 @@ func (q *Queue) Enqueue(ctx context.Context, kind string, payload map[string]any
 	const query = `
 		INSERT INTO index_jobs
 			(id, kind, status, priority, payload, attempt, max_attempts, created_at, next_run_at)
-		VALUES (?, ?, 'queued', 0, ?, 0, ?, ?, ?)`
-	if _, err := q.db.ExecContext(ctx, query, id, kind, string(raw),
+		VALUES (?, ?, 'queued', ?, ?, 0, ?, ?, ?)`
+	if _, err := q.db.ExecContext(ctx, query, id, kind, priority, string(raw),
 		DefaultMaxAttempts, rfc3339(now), rfc3339(now)); err != nil {
 		return "", fmt.Errorf("enqueue job: %w", err)
 	}
@@ -206,6 +214,42 @@ func (q *Queue) HasActive(ctx context.Context, kind string) (bool, error) {
 	return true, nil
 }
 
+// HasQueued reports whether a job of kind is waiting to run.
+func (q *Queue) HasQueued(ctx context.Context, kind string) (bool, error) {
+	var one int
+	err := q.db.QueryRowContext(ctx,
+		`SELECT 1 FROM index_jobs WHERE kind = ? AND status = 'queued' LIMIT 1`, kind).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check queued jobs: %w", err)
+	}
+	return true, nil
+}
+
+// How long finished jobs are kept. Failed ones stay longer: they are what
+// progress reports and what someone looking into a problem reads.
+const (
+	keepFinished = 24 * time.Hour
+	keepFailed   = 7 * 24 * time.Hour
+)
+
+// Prune deletes old finished jobs and returns how many went.
+func (q *Queue) Prune(ctx context.Context) (int, error) {
+	now := time.Now().UTC()
+	res, err := q.db.ExecContext(ctx,
+		`DELETE FROM index_jobs
+		 WHERE (status IN ('completed', 'cancelled') AND finished_at < ?)
+		    OR (status = 'failed' AND finished_at < ?)`,
+		rfc3339(now.Add(-keepFinished)), rfc3339(now.Add(-keepFailed)))
+	if err != nil {
+		return 0, fmt.Errorf("prune jobs: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // ListByStatus returns all jobs with the given status, ordered by created_at.
 func (q *Queue) ListByStatus(ctx context.Context, status string) ([]*Job, error) {
 	rows, err := q.db.QueryContext(ctx,
@@ -229,7 +273,8 @@ func (q *Queue) Cancel(ctx context.Context, id string) error {
 }
 
 // ResetStuck resets any jobs that are stuck in the "running" state back to
-// "queued". Called at startup to recover from a process crash.
+// "queued". Call it only before a library's worker starts, to recover from a
+// crash or power cut: later it would requeue the job being run.
 func (q *Queue) ResetStuck(ctx context.Context) (int, error) {
 	now := rfc3339(time.Now().UTC())
 	res, err := q.db.ExecContext(ctx,
@@ -302,6 +347,11 @@ func (w *Worker) Register(kind string, h Handler) {
 func (w *Worker) Run(ctx context.Context) {
 	w.logger.Info("job worker started", "concurrency", w.concurrency)
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.maintain(ctx)
+	}()
 	for i := 0; i < w.concurrency; i++ {
 		wg.Add(1)
 		go func() {
@@ -311,6 +361,28 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 	wg.Wait()
 	w.logger.Info("job worker stopped")
+}
+
+// maintainEvery is how often a worker prunes its queue and lets SQLite
+// refresh its query planner statistics.
+const maintainEvery = 24 * time.Hour
+
+func (w *Worker) maintain(ctx context.Context) {
+	t := time.NewTicker(maintainEvery)
+	defer t.Stop()
+	for {
+		if _, err := w.queue.Prune(ctx); err != nil && ctx.Err() == nil {
+			w.logger.Warn("prune jobs", "error", err)
+		}
+		if _, err := w.queue.db.ExecContext(ctx, `PRAGMA optimize=0x10002`); err != nil && ctx.Err() == nil {
+			w.logger.Warn("optimize database", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 func (w *Worker) loop(ctx context.Context) {
@@ -368,10 +440,15 @@ func (w *Worker) processOne(ctx context.Context) error {
 
 	w.logger.Info("executing job", "job_id", job.ID, "kind", job.Kind, "attempt", job.Attempt)
 	jobErr := handler(ctx, job)
+	// The outcome is recorded even when the worker is being stopped.
+	record := context.WithoutCancel(ctx)
 	if jobErr != nil {
-		return w.handleFailure(ctx, job, jobErr)
+		if ctx.Err() != nil {
+			return w.requeue(record, job)
+		}
+		return w.handleFailure(record, job, jobErr)
 	}
-	return w.completeJob(ctx, job)
+	return w.completeJob(record, job)
 }
 
 // claim picks the next runnable job, skipping exclusive kinds that already
@@ -467,6 +544,15 @@ func (w *Worker) failJob(ctx context.Context, job *Job, errMsg string) error {
 	return err
 }
 
+// requeue puts back a job that was interrupted by the worker stopping,
+// without counting the attempt.
+func (w *Worker) requeue(ctx context.Context, job *Job) error {
+	_, err := w.queue.db.ExecContext(ctx,
+		`UPDATE index_jobs SET status = 'queued', attempt = ?, started_at = NULL
+		 WHERE id = ? AND status = 'running'`, job.Attempt-1, job.ID)
+	return err
+}
+
 // handleFailure decides whether to retry or permanently fail a job.
 func (w *Worker) handleFailure(ctx context.Context, job *Job, jobErr error) error {
 	w.logger.Warn("job failed", "job_id", job.ID, "kind", job.Kind,
@@ -547,7 +633,11 @@ func scanJobs(rows *sql.Rows) ([]*Job, error) {
 	return out, rows.Err()
 }
 
-func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+// timeFormat is RFC 3339 with a fixed number of decimals, so that the stored
+// strings sort in time order.
+const timeFormat = "2006-01-02T15:04:05.000000000Z07:00"
+
+func rfc3339(t time.Time) string { return t.UTC().Format(timeFormat) }
 
 func parseTime(s string, out *time.Time) error {
 	t, err := time.Parse(time.RFC3339Nano, s)

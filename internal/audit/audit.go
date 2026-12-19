@@ -90,6 +90,19 @@ func (s *Service) Record(ctx context.Context, e Event) {
 	}
 }
 
+// Retention is how long audit records are kept.
+const Retention = 90 * 24 * time.Hour
+
+// Prune deletes records older than cutoff, so the log does not grow without
+// bound on a small disk.
+func (s *Service) Prune(ctx context.Context, cutoff time.Time) error {
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM audit_log WHERE created_at < ?`, cutoff.UTC().Format(time.RFC3339Nano)); err != nil {
+		return fmt.Errorf("prune audit log: %w", err)
+	}
+	return nil
+}
+
 func nullableString(s string) any {
 	if s == "" {
 		return nil

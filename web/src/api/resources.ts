@@ -18,7 +18,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { useLibrariesChangeTick, useLibraryChangeTick } from './libraryEvents';
+import {
+  useAnyLibraryChangeTick,
+  useLibrariesChangeTick,
+  useLibraryChangeTick,
+} from './libraryEvents';
+import { ApiError } from './client';
 import { useLibraryGate } from './libraries';
 
 /** The states every page has to handle. */
@@ -106,7 +111,7 @@ export function useLibraryResource<T>(
       .current(libraryId)
       .then((data) => {
         if (cancelled) return;
-        if (cacheKey) resultCache.set(cacheKey, { at: Date.now(), data });
+        if (cacheKey) remember(cacheKey, data);
         setSettled({ key, status: 'ok', data });
       })
       .catch((error: unknown) => {
@@ -145,7 +150,21 @@ interface Cached<T> {
 /** Results kept across page visits, for the life of the tab. */
 const resultCache = new Map<string, Cached<unknown>>();
 
-/** Test hook: forget every cached result. */
+/** How many results are kept for coming back to; the oldest go first. */
+const CACHE_ENTRIES = 100;
+
+function remember(key: string, data: unknown) {
+  resultCache.delete(key);
+  resultCache.set(key, { at: Date.now(), data });
+  if (resultCache.size > CACHE_ENTRIES) resultCache.delete(resultCache.keys().next().value!);
+}
+
+/** The server answered and said no, as opposed to being unreachable or busy. */
+function isRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500;
+}
+
+/** Forget every cached result (a different account, or a test). */
 export function clearResourceCache() {
   resultCache.clear();
 }
@@ -288,14 +307,22 @@ export function useAllLibrariesResource<T extends object>(
  * Load a resource that does not depend on a library (users, backups).
  *
  * `deps` and `enabled` work as in {@link useLibraryResource}; `enabled` lets a
- * page gate the load on a role it has already resolved.
+ * page gate the load on a role it has already resolved. A `reload` keeps what
+ * is on screen until the new answer arrives.
+ *
+ * `cacheAs` names a result worth keeping across visits. Coming back shows it at
+ * once while it is fetched again, it is fetched again when a library changes,
+ * and a server that cannot be reached leaves it on screen.
  */
 export function useResource<T>(
   fn: () => Promise<T>,
   deps: readonly unknown[] = [],
   enabled = true,
+  cacheAs?: string,
 ): AsyncResource<T> {
-  const [settled, setSettled] = useState<Settled<T>>(null);
+  const [settled, setSettled] = useState<(NonNullable<Settled<T>> & { inputs: string }) | null>(
+    null,
+  );
   const [reloadKey, setReloadKey] = useState(0);
 
   const fnRef = useRef(fn);
@@ -303,35 +330,171 @@ export function useResource<T>(
     fnRef.current = fn;
   });
 
-  const key = enabled ? `${JSON.stringify(deps)}|${reloadKey}` : null;
+  const inputs = enabled ? JSON.stringify(deps) : null;
+  const key = inputs === null ? null : `${inputs}|${reloadKey}`;
+  const cacheKey = inputs !== null && cacheAs ? `${cacheAs}|${inputs}` : null;
+  const changeTick = useAnyLibraryChangeTick(cacheKey !== null);
 
   useEffect(() => {
-    if (key === null) return;
+    if (key === null || inputs === null) return;
     let cancelled = false;
     fnRef
       .current()
       .then((data) => {
         if (cancelled) return;
-        setSettled({ key, status: 'ok', data });
+        if (cacheKey) remember(cacheKey, data);
+        setSettled({ key, inputs, status: 'ok', data });
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        setSettled({ key, status: 'error', message: toMessage(error) });
+        if (cacheKey) {
+          if (resultCache.has(cacheKey) && !isRefusal(error)) return;
+          resultCache.delete(cacheKey);
+        }
+        setSettled({ key, inputs, status: 'error', message: toMessage(error) });
       });
     return () => {
       cancelled = true;
     };
     // The key encodes every input, so it is the only dependency that matters.
-  }, [key]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `inputs` is part of `key`.
+  }, [key, cacheKey, changeTick]);
 
-  const current = key !== null && settled?.key === key ? settled : null;
+  // Data for the same inputs stays up during a reload; an error does not.
+  const current =
+    settled !== null &&
+    inputs !== null &&
+    settled.inputs === inputs &&
+    (settled.status === 'ok' || settled.key === key)
+      ? settled
+      : null;
+  const cached = cacheKey ? (resultCache.get(cacheKey) as Cached<T> | undefined) : undefined;
+  const shown = current ?? (cached ? { status: 'ok' as const, data: cached.data } : null);
 
   const reload = useCallback(() => setReloadKey((k) => k + 1), []);
 
   return {
-    data: current?.status === 'ok' ? current.data : null,
-    loading: key !== null && current === null,
+    data: shown?.status === 'ok' ? shown.data : null,
+    loading: key !== null && shown === null,
     error: current?.status === 'error' ? current.message : null,
     reload,
+  };
+}
+
+export interface PagedResource<T> {
+  items: T[] | null;
+  total: number;
+  /** A request is in flight. */
+  loading: boolean;
+  error: string | null;
+  /** Fetch the page after the ones held, and append it. */
+  loadMore: () => void;
+  reload: () => void;
+}
+
+interface Page<T> {
+  items: T[];
+  total: number;
+}
+
+/**
+ * A long list fetched a page at a time and appended to. What has been loaded is
+ * kept under `key`, so coming back shows all of it at once; it is then (and on
+ * a library change) fetched again in one request.
+ */
+export function usePagedResource<T>(
+  fetchPage: (offset: number, limit: number) => Promise<Page<T>>,
+  key: string,
+  pageSize: number,
+  idOf: (item: T) => string,
+): PagedResource<T> {
+  const cacheKey = `paged|${key}`;
+  const [state, setState] = useState<{
+    key: string;
+    /** The full fetch this answers, or follows. */
+    stamp: string;
+    page: Page<T> | null;
+    error: string | null;
+    loadingMore: boolean;
+  } | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const changeTick = useAnyLibraryChangeTick(true);
+  const fnRef = useRef(fetchPage);
+  useEffect(() => {
+    fnRef.current = fetchPage;
+  });
+  // Bumped by every full fetch, so a page requested before it is dropped.
+  const generation = useRef(0);
+  const busy = useRef(false);
+
+  const stamp = `${key}|${reloadKey}|${changeTick}`;
+
+  useEffect(() => {
+    const counter = generation;
+    const mine = ++counter.current;
+    busy.current = true;
+    const held = resultCache.get(cacheKey)?.data as Page<T> | undefined;
+    fnRef
+      .current(0, Math.max(pageSize, held?.items.length ?? 0))
+      .then((page) => {
+        if (mine !== generation.current) return;
+        busy.current = false;
+        remember(cacheKey, page);
+        setState({ key, stamp, page, error: null, loadingMore: false });
+      })
+      .catch((error: unknown) => {
+        if (mine !== generation.current) return;
+        busy.current = false;
+        const keep = held && !isRefusal(error);
+        if (!keep) resultCache.delete(cacheKey);
+        setState({
+          key,
+          stamp,
+          page: keep ? held : null,
+          error: keep ? null : toMessage(error),
+          loadingMore: false,
+        });
+      });
+    return () => {
+      counter.current++;
+    };
+  }, [key, cacheKey, pageSize, stamp]);
+
+  const current = state?.key === key ? state : null;
+  const page = current?.page ?? (resultCache.get(cacheKey)?.data as Page<T> | undefined) ?? null;
+
+  const loadMore = () => {
+    if (busy.current || !page) return;
+    busy.current = true;
+    const mine = generation.current;
+    setState({ key, stamp, page, error: null, loadingMore: true });
+    fnRef
+      .current(page.items.length, pageSize)
+      .then((next) => {
+        if (mine !== generation.current) return;
+        busy.current = false;
+        // The list may have shifted between requests: skip what is held.
+        const seen = new Set(page.items.map(idOf));
+        const fresh = next.items.filter((item) => !seen.has(idOf(item)));
+        const items = [...page.items, ...fresh];
+        // Nothing new means there is no more to ask for.
+        const merged = { items, total: fresh.length ? next.total : items.length };
+        remember(cacheKey, merged);
+        setState({ key, stamp, page: merged, error: null, loadingMore: false });
+      })
+      .catch((error: unknown) => {
+        if (mine !== generation.current) return;
+        busy.current = false;
+        setState({ key, stamp, page, error: toMessage(error), loadingMore: false });
+      });
+  };
+
+  return {
+    items: page?.items ?? null,
+    total: page?.total ?? 0,
+    loading: current === null || current.stamp !== stamp || current.loadingMore,
+    error: current?.error ?? null,
+    loadMore,
+    reload: () => setReloadKey((k) => k + 1),
   };
 }

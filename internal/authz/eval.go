@@ -20,6 +20,10 @@ import (
 //     explicit deny wins over an inherited allow on the same key.
 //   - Anything not explicitly granted is denied by default.
 
+// maxCachedDecisions bounds the decision cache. There is one entry per user
+// and resource, so without a cap it grows with every file anyone touches.
+const maxCachedDecisions = 4096
+
 // covers reports whether ancestorKey is a prefix-or-equal of resourceKey at a
 // "/" boundary.
 func covers(ancestorKey, resourceKey string) bool {
@@ -104,6 +108,13 @@ func (s *Service) Effective(ctx context.Context, userID, key string) (CapSet, er
 	}
 
 	s.mu.Lock()
+	if len(s.decides) >= maxCachedDecisions {
+		// Full: drop one arbitrary entry (map order is random) to make room.
+		for k := range s.decides {
+			delete(s.decides, k)
+			break
+		}
+	}
 	s.decides[decisionCacheKey{userID, key}] = decision{caps: cloneCaps(caps), generation: gen}
 	s.mu.Unlock()
 	return caps, nil

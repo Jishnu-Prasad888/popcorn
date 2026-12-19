@@ -23,6 +23,12 @@ const refOf = (c: Card): Ref => ({ library_id: c.library_id, type: c.type, id: c
 export function ItemActions({ item, onChange }: { item: Card; onChange?: () => void }) {
   const toast = useToast();
   const [state, setState] = useState<UserState | undefined>(item.state);
+  // Fresh data from the server (a revalidated page) replaces what is held.
+  const [from, setFrom] = useState(item.state);
+  if (from !== item.state) {
+    setFrom(item.state);
+    setState(item.state);
+  }
   const [addTo, setAddTo] = useState<'collection' | 'playlist' | null>(null);
   const ref = refOf(item);
 

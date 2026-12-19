@@ -31,6 +31,9 @@ avoided; content hashing is reserved (see [indexing.md](indexing.md)).
   transactions of up to 500 rows or 250 ms, never while a file is being
   hashed, so other writers are not held up. Follow-up media jobs are enqueued
   in batches, and files are classified (`media_type`) as they are indexed.
+- **Quiet when idle.** A rescan of an unchanged library writes no file rows
+  and starts no follow-up jobs. Finished jobs are pruned daily, and so are
+  expired sessions and audit records older than 90 days.
 - **Background jobs drain back to back** and media jobs run on a bounded pool
   (`POPCORN_MEDIA_WORKERS`, default half the CPUs, 1–4: two on a Raspberry
   Pi 4). Scans of one library never overlap. The claim query walks an index
@@ -39,10 +42,15 @@ avoided; content hashing is reserved (see [indexing.md](indexing.md)).
   file's version (`?v=<mod_time>-<size>`); otherwise they revalidate with a
   304 that never reads or decrypts the file. A thumbnail older than its file
   is regenerated on request, and a scan drops the thumbnail of a modified file.
+- **Sized artwork.** Grids ask for narrower posters and stills
+  (`?w=240|360|500|780` on the artwork URL). Copies are made on first request,
+  two at a time, and kept in the library's `.popcorn/cache/artwork/`, which is
+  safe to delete.
 - **Compression.** JSON API responses are gzipped for clients that accept it;
   the embedded web UI is gzipped once and kept in memory, with ETags.
-- **Index-backed folder views.** Folder filters pair the escaped `LIKE` with a
-  `rel_path` range so SQLite seeks the folder instead of scanning the library.
+- **Index-backed listings.** Direct folder listings use the computed
+  `parent_dir` column, subtree filters a `rel_path` range, and every sort order
+  has an index. A listing's total is counted again only when the index changes.
 - **Small binary.** The embed step clears old bundles and leaves source maps
   out; release binaries are ~15 MB for linux, darwin and windows on amd64
   and arm64.

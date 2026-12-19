@@ -19,6 +19,12 @@ import (
 // and returns the server handler plus a fresh client that carries cookies.
 func newAuthTestServer(t *testing.T) (http.Handler, *testClient) {
 	t.Helper()
+	handler := newAuthServer(t).Handler()
+	return handler, &testClient{handler: handler}
+}
+
+func newAuthServer(t *testing.T) *Server {
+	t.Helper()
 	pool, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("open test database: %v", err)
@@ -32,8 +38,7 @@ func newAuthTestServer(t *testing.T) (http.Handler, *testClient) {
 	auditSvc := audit.New(pool, logger)
 	authSvc := auth.NewService(pool, logger, auditSvc)
 
-	handler := New(Dependencies{Logger: logger, DB: pool, Auth: authSvc}).Handler()
-	return handler, &testClient{handler: handler}
+	return New(Dependencies{Logger: logger, DB: pool, Auth: authSvc})
 }
 
 // testClient performs requests against the handler while carrying the cookies

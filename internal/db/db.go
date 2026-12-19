@@ -16,6 +16,9 @@ import (
 // Driver is the database/sql driver name used for all Popcorn SQLite databases.
 const Driver = "sqlite"
 
+// maxConns bounds the server database's connection pool.
+const maxConns = 4
+
 // Open opens (creating if necessary) the SQLite database at path and
 // configures pragmas that apply to every pooled connection.
 //
@@ -33,8 +36,10 @@ func Open(path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
-	pool.SetMaxOpenConns(1)
-	pool.SetMaxIdleConns(1)
+	// WAL serves readers in parallel; writers queue on the database lock
+	// (busy_timeout), so one slow query no longer holds up every request.
+	pool.SetMaxOpenConns(maxConns)
+	pool.SetMaxIdleConns(maxConns)
 	pool.SetConnMaxLifetime(0)
 	pool.SetConnMaxIdleTime(0)
 
@@ -63,6 +68,7 @@ func dsn(path string) string {
 		"busy_timeout(5000)",
 		"synchronous(NORMAL)",
 		"journal_mode(WAL)",
+		"cache_size(-4000)",
 	}
 	u := "file:" + filepath.ToSlash(path) + "?"
 	for i, p := range pragmas {
@@ -71,5 +77,7 @@ func dsn(path string) string {
 		}
 		u += "_pragma=" + p
 	}
-	return u
+	// See librarydb: a transaction takes the write lock when it begins, so it
+	// waits its turn instead of failing when it first writes.
+	return u + "&_txlock=immediate"
 }
